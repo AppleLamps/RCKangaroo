@@ -1,97 +1,28 @@
-(c) 2024-2026, RetiredCoder (RC)
+# RCKangaroo · AppleLamps fork
 
-RCKangaroo is free and open-source (GPLv3).
-This software demonstrates efficient GPU implementation of SOTA v2 Kangaroo method for solving ECDLP. 
-It's part #3 of my research, you can find more details here: https://github.com/RetiredC
+This is a fork of [RetiredCoder’s original RCKangaroo](https://github.com/RetiredC/RCKangaroo). **RetiredCoder (RC) wrote the original solver and its GPU implementation.** AppleLamps maintains this fork and documented the Blackwell changes and benchmark results below.
 
-Discussion thread: https://bitcointalk.org/index.php?topic=5517607
+RCKangaroo is an open-source NVIDIA GPU research implementation of Pollard’s kangaroo method for the elliptic-curve discrete logarithm problem (ECDLP). The results on this page are from generated benchmark instances, not live targets.
 
+## Blackwell benchmark: 13.8% higher measured throughput
 
-<b>Features:</b>
+The fork’s Turbo-PTX path reached **12.24 billion steps/s**, up from **10.76–10.79 billion steps/s** for the C++ fallback, on one NVIDIA RTX PRO 6000 Blackwell Server Edition. This is a throughput comparison, not a claim that all instances finish 13.8% faster.
 
-- Lowest K=1.15, it means 1.8 times less required operations compared to classic method with K=2.1, also it means that you need 1.8 times less memory to store DPs.
-- Fastest: about 14.5GH/s for 4090 and 19.3GH/s for 5090 (turbo kernels).
-- Keeps DP overhead as small as possible.
-- Supports ranges up to 170 bits.
-- Both Windows and Linux are supported.
+| Test | Observed result | What it measures |
+| --- | --- | --- |
+| C++ fallback | 10.757–10.788 billion steps/s | Baseline throughput |
+| Turbo-PTX | 12.210–12.244 billion steps/s | Throughput on the same GPU model |
+| Search comparison | 13 completed solves vs. 10 in two 38-second runs | Completed solves in fixed windows; the logs do not establish matched inputs |
+| Saved-table reuse | 5 of 5 answers matched; 1.29–4.05 seconds each | Time to solve after table generation; excludes the one-time setup |
 
+**Environment:** NVIDIA RTX PRO 6000 Blackwell Server Edition; driver 620.73.04; compiled with CUDA Toolkit 12.8.61. **Source:** [benchmark implementation commit `7f9ce41`](https://github.com/AppleLamps/RCKangaroo/commit/7f9ce4149c4d69f501be0bded07737747ead2039). The table reports measurements from the Blackwell test logs, not hardware projections.
 
-<b>Turbo kernels for 4xxx and 5xxx cards:</b>
-- Written in pure assembler (using RCAsm) to use full power of GPUs.
-- "Triple Montgomery trick" (let's name it like that) is applied to reduce GPU resources used for inverse calculation to about 3% only.
-- Inverse calculation is masked completely and excluded from the main loop.
+## What this fork adds
 
+- A native Blackwell Turbo-PTX path, with the original C++ fallback retained for reference.
+- A revised search variant alongside the legacy baseline for comparison.
+- Saved-table generation and reuse, with an end-to-end correctness check on generated instances.
 
-<b>Limitations:</b>
+## Credits and license
 
-- No advanced features like networking, saving/loading DPs, etc.
-
-
-<b>Command line parameters:</b>
-
-<b>-gpu</b>		which GPUs are used, for example, "035" means that GPUs #0, #3 and #5 are used. If not specified, all available GPUs are used. 
-
-<b>-pubkey</b>		public key to solve, both compressed and uncompressed keys are supported. If not specified, software starts in benchmark mode and solves random keys. 
-
-<b>-start</b>		start offset of the key, in hex. Mandatory if "-pubkey" option is specified. For example, for puzzle #85 start offset is "1000000000000000000000". 
-
-<b>-range</b>		bit range of private the key. Mandatory if "-pubkey" option is specified. For example, for puzzle #85 bit range is "84" (84 bits). Must be in range 32...170. 
-
-<b>-dp</b>		DP bits. Must be in range 14...32. Low DP bits values cause larger DB but reduces DP overhead and vice versa. 
-
-<b>-max</b>		option to limit max number of operations. For example, value 5.5 limits number of operations to 5.5 * 1.15 * sqrt(range), software stops when the limit is reached. 
-
-<b>-tames</b>		filename with tames. If file not found, software generates tames (option "-max" is required) and saves them to the file. If the file is found, software loads tames to speedup solving. 
-
-When public key is solved, software displays it and also writes it to "RESULTS.TXT" file. 
-
-Sample command line for puzzle #85:
-
-RCKangaroo.exe -dp 16 -range 84 -start 1000000000000000000000 -pubkey 0329c4574a4fd8c810b7e42a4b398882b381bcd85e40c6883712912d167c83e73a
-
-Sample command to generate tames:
-
-RCKangaroo.exe -dp 16 -range 76 -tames tames76.dat -max 10
-
-Then you can restart software with same parameters to see less K in benchmark mode or add "-tames tames76.dat" to solve some public key in 76-bit range faster.
-
-
-<b>Some notes:</b>
-
-Fastest ECDLP solvers will always use SOTA/SOTA+ method, as it's 1.4/1.5 times faster and requires less memory for DPs compared to the best 3-way kangaroos with K=1.6. 
-Even if you already have a faster implementation of kangaroo jumps, incorporating SOTA method will improve it further. 
-While adding the necessary loop-handling code will cause you to lose about 5–15% of your current speed, the SOTA method itself will provide a 40% performance increase. 
-Overall, this translates to roughly a 25% net improvement, which should not be ignored if your goal is to build a truly fast solver. 
-
-
-<b>Changelog:</b>
-
-v4.0:
-
-- added turbo kernels (asm) for 4xxx and 5xxx cards, about 14.5GH/s for 4090 and 19.3GH for 5090.
-- this version is optimized for 4xxx and 5xxx cards, for older cards use previous versions for best performance.
-- added estimation for K with DP overhead.
-- some minor changes, fixed some bugs.
-
-v3.1:
-
-- fixed "gpu illegal memory access" bug.
-- some small improvements.
-
-v3.0:
-
-- added "-tames" and "-max" options.
-- fixed some bugs.
-
-v2.0:
-
-- added support for 30xx, 20xx and 1xxx cards.
-- some minor changes.
-
-v1.1:
-
-- added ability to start software on 30xx cards.
-
-v1.0:
-
-- initial release.
+Original RCKangaroo: **RetiredCoder (RC)**, copyright 2024–2026. See the [upstream project](https://github.com/RetiredC/RCKangaroo) for the original research notes and release history. This fork retains the [GPLv3 license](LICENSE.TXT).
