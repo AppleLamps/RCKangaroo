@@ -795,6 +795,48 @@ void EcInt::Mul_i64(EcInt& val, i64 multiplier)
 	Mul320_by_64(data, (u64)multiplier, data);
 }
 
+u32 EcInt::ModU32(u32 div) const
+{
+	u64 rem = 0;
+	for (int i = 4; i >= 0; i--)
+	{
+		u64 hi = (rem << 32) | (data[i] >> 32);
+		rem = hi % div;
+		u64 lo = (rem << 32) | (data[i] & 0xFFFFFFFFull);
+		rem = lo % div;
+	}
+	return (u32)rem;
+}
+
+u32 EcInt::DivU32(u32 div)
+{
+	u64 rem = 0;
+	for (int i = 4; i >= 0; i--)
+	{
+		u64 hi = (rem << 32) | (data[i] >> 32);
+		u64 qhi = hi / div;
+		rem = hi % div;
+		u64 lo = (rem << 32) | (data[i] & 0xFFFFFFFFull);
+		u64 qlo = lo / div;
+		rem = lo % div;
+		data[i] = (qhi << 32) | qlo;
+	}
+	return (u32)rem;
+}
+
+void EcInt::SnapModU32(u32 mod, u32 r)
+{
+	u32 rem = ModU32(mod);
+	u32 target = r % mod;
+	u32 delta = (target + mod - rem) % mod;
+	if (delta)
+	{
+		EcInt add;
+		add.Set(delta);
+		Add(add);
+	}
+}
+
 #define APPLY_DIV_SHIFT() kbnt -= index; val >>= index; matrix[0] <<= index; matrix[1] <<= index; 
 	
 // https://tches.iacr.org/index.php/TCHES/article/download/8298/7648/4494

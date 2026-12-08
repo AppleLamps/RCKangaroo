@@ -52,14 +52,22 @@ target_include_directories(${TARGET_NAME} PRIVATE
     ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-# Preserve the PTX targets from the old Makefile exactly.
+# Native SASS for Ada (sm_89) and Blackwell (sm_120 on CUDA 12.8+) alongside PTX targets.
 target_compile_options(${TARGET_NAME} PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v>
+    $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_89,code=sm_89>
     $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_89,code=compute_89>
     $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_86,code=compute_86>
     $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_75,code=compute_75>
     $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_61,code=compute_61>
 )
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
+    target_compile_options(${TARGET_NAME} PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120,code=sm_120>
+        $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120,code=compute_120>
+    )
+endif()
 
 # Match the working project: static CUDA runtime plus NVIDIA driver API.
 if(NOT TARGET CUDA::cudart_static)

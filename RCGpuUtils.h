@@ -630,3 +630,1139 @@ __device__ __forceinline__ void InvModP(u32* res)
 		sub_288_P(res);
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Turbo-PTX 32-bit inline PTX secp256k1 field arithmetic & GPU-scope memory primitives
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+__device__ __forceinline__ void Copy256_u32(u32 dst[8], const u32 src[8])
+{
+	dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+	dst[4] = src[4]; dst[5] = src[5]; dst[6] = src[6]; dst[7] = src[7];
+}
+
+__device__ __forceinline__ u32 ld_acquire_gpu_u32(const u32* ptr)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+	u32 val;
+	asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"((unsigned long long)(ptr)) : "memory");
+	return val;
+#else
+	u32 val = *(const volatile u32*)ptr;
+	__threadfence();
+	return val;
+#endif
+}
+
+__device__ __forceinline__ void st_release_gpu_u32(u32* ptr, u32 val)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+	asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"((unsigned long long)(ptr)), "r"(val) : "memory");
+#else
+	__threadfence();
+	*(volatile u32*)ptr = val;
+#endif
+}
+
+__device__ __forceinline__ void atom_release_gpu_or_u32(u32* ptr, u32 val)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+	u32 old;
+	asm volatile("atom.release.gpu.global.or.b32 %0, [%1], %2;"
+		: "=r"(old) : "l"((unsigned long long)(ptr)), "r"(val) : "memory");
+	(void)old;
+#else
+	__threadfence();
+	atomicOr(ptr, val);
+#endif
+}
+
+__device__ __forceinline__ void ld_cg_256(u32 dst[8], const u32* ptr)
+{
+	asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+		: "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+		: "l"((unsigned long long)(ptr)) : "memory");
+	asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+		: "=r"(dst[4]), "=r"(dst[5]), "=r"(dst[6]), "=r"(dst[7])
+		: "l"((unsigned long long)(ptr + 4)) : "memory");
+}
+
+__device__ __forceinline__ void st_cg_256(u32* ptr, const u32 src[8])
+{
+	asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+		:: "l"((unsigned long long)(ptr)), "r"(src[0]), "r"(src[1]), "r"(src[2]), "r"(src[3]) : "memory");
+	asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+		:: "l"((unsigned long long)(ptr + 4)), "r"(src[4]), "r"(src[5]), "r"(src[6]), "r"(src[7]) : "memory");
+}
+
+// Canonicalize r in [0, 2^256-1] into [0, P-1]. Fast path (r[7] != 0xFFFFFFFF) is 1 compare (prob 1 - 2^-32).
+__device__ __forceinline__ void CanonP_PTX(u32 r[8])
+{
+	if (__builtin_expect(r[7] == 0xFFFFFFFFu, 0))
+	{
+		if ((r[6] & r[5] & r[4] & r[3] & r[2]) == 0xFFFFFFFFu &&
+			(r[1] > 0xFFFFFFFEu || (r[1] == 0xFFFFFFFEu && r[0] >= 0xFFFFFC2Fu)))
+		{
+			asm(
+				"add.cc.u32  %0, %0, 0x3D1;\n\t"
+				"addc.cc.u32 %1, %1, 1;\n\t"
+				"addc.cc.u32 %2, %2, 0;\n\t"
+				"addc.cc.u32 %3, %3, 0;\n\t"
+				"addc.cc.u32 %4, %4, 0;\n\t"
+				"addc.cc.u32 %5, %5, 0;\n\t"
+				"addc.cc.u32 %6, %6, 0;\n\t"
+				"addc.u32    %7, %7, 0;\n\t"
+				: "+r"(r[0]), "+r"(r[1]), "+r"(r[2]), "+r"(r[3]),
+				  "+r"(r[4]), "+r"(r[5]), "+r"(r[6]), "+r"(r[7])
+			);
+		}
+	}
+}
+
+// Branchless single-block 32-bit PTX: r = (a - b) mod P for a, b in [0, P-1].
+// Uses internal .reg s0..s7 written to %0..%7 only at exit (zero input/output aliasing risk).
+__device__ __forceinline__ void SubModP_PTX(u32 r[8], const u32 a[8], const u32 b[8])
+{
+	u32 r0, r1, r2, r3, r4, r5, r6, r7;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7, brw, c0, c1;\n\t"
+		"sub.cc.u32  s0, %8,  %16;\n\t"
+		"subc.cc.u32 s1, %9,  %17;\n\t"
+		"subc.cc.u32 s2, %10, %18;\n\t"
+		"subc.cc.u32 s3, %11, %19;\n\t"
+		"subc.cc.u32 s4, %12, %20;\n\t"
+		"subc.cc.u32 s5, %13, %21;\n\t"
+		"subc.cc.u32 s6, %14, %22;\n\t"
+		"subc.cc.u32 s7, %15, %23;\n\t"
+		"subc.u32    brw, 0, 0;\n\t"
+		"and.b32     c0, brw, 0x3D1;\n\t"
+		"and.b32     c1, brw, 1;\n\t"
+		"sub.cc.u32  %0, s0, c0;\n\t"
+		"subc.cc.u32 %1, s1, c1;\n\t"
+		"subc.cc.u32 %2, s2, 0;\n\t"
+		"subc.cc.u32 %3, s3, 0;\n\t"
+		"subc.cc.u32 %4, s4, 0;\n\t"
+		"subc.cc.u32 %5, s5, 0;\n\t"
+		"subc.cc.u32 %6, s6, 0;\n\t"
+		"subc.u32    %7, s7, 0;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
+		  "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+	r[0] = r0; r[1] = r1; r[2] = r2; r[3] = r3;
+	r[4] = r4; r[5] = r5; r[6] = r6; r[7] = r7;
+}
+
+// Single-block 32-bit PTX: r = (a + b) mod P for a, b in [0, P-1].
+__device__ __forceinline__ void AddModP_PTX(u32 r[8], const u32 a[8], const u32 b[8])
+{
+	u32 r0, r1, r2, r3, r4, r5, r6, r7;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7, cf, c0;\n\t"
+		"add.cc.u32  s0, %8,  %16;\n\t"
+		"addc.cc.u32 s1, %9,  %17;\n\t"
+		"addc.cc.u32 s2, %10, %18;\n\t"
+		"addc.cc.u32 s3, %11, %19;\n\t"
+		"addc.cc.u32 s4, %12, %20;\n\t"
+		"addc.cc.u32 s5, %13, %21;\n\t"
+		"addc.cc.u32 s6, %14, %22;\n\t"
+		"addc.cc.u32 s7, %15, %23;\n\t"
+		"addc.u32    cf, 0, 0;\n\t"
+		"mul.lo.u32  c0, cf, 0x3D1;\n\t"
+		"add.cc.u32  %0, s0, c0;\n\t"
+		"addc.cc.u32 %1, s1, cf;\n\t"
+		"addc.cc.u32 %2, s2, 0;\n\t"
+		"addc.cc.u32 %3, s3, 0;\n\t"
+		"addc.cc.u32 %4, s4, 0;\n\t"
+		"addc.cc.u32 %5, s5, 0;\n\t"
+		"addc.cc.u32 %6, s6, 0;\n\t"
+		"addc.u32    %7, s7, 0;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
+		  "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+	r[0] = r0; r[1] = r1; r[2] = r2; r[3] = r3;
+	r[4] = r4; r[5] = r5; r[6] = r6; r[7] = r7;
+	CanonP_PTX(r);
+}
+
+// Single-block 32-bit PTX: r = (-a) mod P for a in [0, P-1].
+__device__ __forceinline__ void NegModP_PTX(u32 r[8], const u32 a[8])
+{
+	if ((a[0] | a[1] | a[2] | a[3] | a[4] | a[5] | a[6] | a[7]) == 0u)
+	{
+		r[0] = r[1] = r[2] = r[3] = r[4] = r[5] = r[6] = r[7] = 0u;
+		return;
+	}
+	u32 r0, r1, r2, r3, r4, r5, r6, r7;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7;\n\t"
+		"sub.cc.u32  s0, 0xFFFFFC2F, %8;\n\t"
+		"subc.cc.u32 s1, 0xFFFFFFFE, %9;\n\t"
+		"subc.cc.u32 s2, 0xFFFFFFFF, %10;\n\t"
+		"subc.cc.u32 s3, 0xFFFFFFFF, %11;\n\t"
+		"subc.cc.u32 s4, 0xFFFFFFFF, %12;\n\t"
+		"subc.cc.u32 s5, 0xFFFFFFFF, %13;\n\t"
+		"subc.cc.u32 s6, 0xFFFFFFFF, %14;\n\t"
+		"subc.u32    s7, 0xFFFFFFFF, %15;\n\t"
+		"mov.u32 %0, s0; mov.u32 %1, s1; mov.u32 %2, s2; mov.u32 %3, s3;\n\t"
+		"mov.u32 %4, s4; mov.u32 %5, s5; mov.u32 %6, s6; mov.u32 %7, s7;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7])
+	);
+	r[0] = r0; r[1] = r1; r[2] = r2; r[3] = r3;
+	r[4] = r4; r[5] = r5; r[6] = r6; r[7] = r7;
+}
+
+// Compute 9-limb unsigned ad[0..8] = 2*P - x1 - x2 (ad[8] in {0, 1}) for x1, x2 in [0, P-1].
+__device__ __forceinline__ void Calc2PMinusX1MinusX2_PTX(u32 ad[9], const u32 x1[8], const u32 x2[8])
+{
+	u32 d0, d1, d2, d3, d4, d5, d6, d7, d8;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7, s8;\n\t"
+		"sub.cc.u32  s0, 0xFFFFF85E, %9;\n\t"
+		"subc.cc.u32 s1, 0xFFFFFFFD, %10;\n\t"
+		"subc.cc.u32 s2, 0xFFFFFFFF, %11;\n\t"
+		"subc.cc.u32 s3, 0xFFFFFFFF, %12;\n\t"
+		"subc.cc.u32 s4, 0xFFFFFFFF, %13;\n\t"
+		"subc.cc.u32 s5, 0xFFFFFFFF, %14;\n\t"
+		"subc.cc.u32 s6, 0xFFFFFFFF, %15;\n\t"
+		"subc.cc.u32 s7, 0xFFFFFFFF, %16;\n\t"
+		"subc.u32    s8, 1, 0;\n\t"
+		"sub.cc.u32  s0, s0, %17;\n\t"
+		"subc.cc.u32 s1, s1, %18;\n\t"
+		"subc.cc.u32 s2, s2, %19;\n\t"
+		"subc.cc.u32 s3, s3, %20;\n\t"
+		"subc.cc.u32 s4, s4, %21;\n\t"
+		"subc.cc.u32 s5, s5, %22;\n\t"
+		"subc.cc.u32 s6, s6, %23;\n\t"
+		"subc.cc.u32 s7, s7, %24;\n\t"
+		"subc.u32    s8, s8, 0;\n\t"
+		"mov.u32 %0, s0; mov.u32 %1, s1; mov.u32 %2, s2; mov.u32 %3, s3;\n\t"
+		"mov.u32 %4, s4; mov.u32 %5, s5; mov.u32 %6, s6; mov.u32 %7, s7; mov.u32 %8, s8;\n\t"
+		"}\n\t"
+		: "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3),
+		  "=r"(d4), "=r"(d5), "=r"(d6), "=r"(d7), "=r"(d8)
+		: "r"(x1[0]), "r"(x1[1]), "r"(x1[2]), "r"(x1[3]),
+		  "r"(x1[4]), "r"(x1[5]), "r"(x1[6]), "r"(x1[7]),
+		  "r"(x2[0]), "r"(x2[1]), "r"(x2[2]), "r"(x2[3]),
+		  "r"(x2[4]), "r"(x2[5]), "r"(x2[6]), "r"(x2[7])
+	);
+	ad[0] = d0; ad[1] = d1; ad[2] = d2; ad[3] = d3;
+	ad[4] = d4; ad[5] = d5; ad[6] = d6; ad[7] = d7; ad[8] = d8;
+}
+
+// Single-block branchless 32-bit inline PTX: r = (a * b) mod P in [0, 2^256-1] (73 IMAD.WIDE, 0 branches).
+// All accumulation uses internal .reg s0..s15; outputs %0..%7 written only at exit (zero aliasing risk).
+__device__ __forceinline__ void MulModP_PTX(u32 r[8], const u32 a[8], const u32 b[8])
+{
+	u32 r0, r1, r2, r3, r4, r5, r6, r7;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7;\n\t"
+		".reg .u32 s8, s9, s10, s11, s12, s13, s14, s15, cn, t8, t9, mid, cA, cf, c0;\n\t"
+		// Row 0: a[0] * b[0..7]
+		"mul.lo.u32     s0, %8, %16;\n\t"
+		"mul.hi.u32     s1, %8, %16;\n\t"
+		"mul.lo.u32     s2, %8, %18;\n\t"
+		"mul.hi.u32     s3, %8, %18;\n\t"
+		"mul.lo.u32     s4, %8, %20;\n\t"
+		"mul.hi.u32     s5, %8, %20;\n\t"
+		"mul.lo.u32     s6, %8, %22;\n\t"
+		"mul.hi.u32     s7, %8, %22;\n\t"
+		"mad.lo.cc.u32  s1, %8, %17, s1;\n\t"
+		"madc.hi.cc.u32 s2, %8, %17, s2;\n\t"
+		"madc.lo.cc.u32 s3, %8, %19, s3;\n\t"
+		"madc.hi.cc.u32 s4, %8, %19, s4;\n\t"
+		"madc.lo.cc.u32 s5, %8, %21, s5;\n\t"
+		"madc.hi.cc.u32 s6, %8, %21, s6;\n\t"
+		"madc.lo.cc.u32 s7, %8, %23, s7;\n\t"
+		"madc.hi.u32    s8, %8, %23, 0;\n\t"
+		// Row 1: a[1] * b[0..7]
+		"mad.lo.cc.u32  s1, %9, %16, s1;\n\t"
+		"madc.hi.cc.u32 s2, %9, %16, s2;\n\t"
+		"madc.lo.cc.u32 s3, %9, %18, s3;\n\t"
+		"madc.hi.cc.u32 s4, %9, %18, s4;\n\t"
+		"madc.lo.cc.u32 s5, %9, %20, s5;\n\t"
+		"madc.hi.cc.u32 s6, %9, %20, s6;\n\t"
+		"madc.lo.cc.u32 s7, %9, %22, s7;\n\t"
+		"madc.hi.cc.u32 s8, %9, %22, s8;\n\t"
+		"addc.u32       s9, 0, 0;\n\t"
+		"mad.lo.cc.u32  s2, %9, %17, s2;\n\t"
+		"madc.hi.cc.u32 s3, %9, %17, s3;\n\t"
+		"madc.lo.cc.u32 s4, %9, %19, s4;\n\t"
+		"madc.hi.cc.u32 s5, %9, %19, s5;\n\t"
+		"madc.lo.cc.u32 s6, %9, %21, s6;\n\t"
+		"madc.hi.cc.u32 s7, %9, %21, s7;\n\t"
+		"madc.lo.cc.u32 s8, %9, %23, s8;\n\t"
+		"madc.hi.cc.u32 s9, %9, %23, s9;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 2: a[2] * b[0..7]
+		"mad.lo.cc.u32  s2, %10, %16, s2;\n\t"
+		"madc.hi.cc.u32 s3, %10, %16, s3;\n\t"
+		"madc.lo.cc.u32 s4, %10, %18, s4;\n\t"
+		"madc.hi.cc.u32 s5, %10, %18, s5;\n\t"
+		"madc.lo.cc.u32 s6, %10, %20, s6;\n\t"
+		"madc.hi.cc.u32 s7, %10, %20, s7;\n\t"
+		"madc.lo.cc.u32 s8, %10, %22, s8;\n\t"
+		"madc.hi.cc.u32 s9, %10, %22, s9;\n\t"
+		"addc.u32       s10, cn, 0;\n\t"
+		"mad.lo.cc.u32  s3, %10, %17, s3;\n\t"
+		"madc.hi.cc.u32 s4, %10, %17, s4;\n\t"
+		"madc.lo.cc.u32 s5, %10, %19, s5;\n\t"
+		"madc.hi.cc.u32 s6, %10, %19, s6;\n\t"
+		"madc.lo.cc.u32 s7, %10, %21, s7;\n\t"
+		"madc.hi.cc.u32 s8, %10, %21, s8;\n\t"
+		"madc.lo.cc.u32 s9, %10, %23, s9;\n\t"
+		"madc.hi.cc.u32 s10, %10, %23, s10;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 3: a[3] * b[0..7]
+		"mad.lo.cc.u32  s3, %11, %16, s3;\n\t"
+		"madc.hi.cc.u32 s4, %11, %16, s4;\n\t"
+		"madc.lo.cc.u32 s5, %11, %18, s5;\n\t"
+		"madc.hi.cc.u32 s6, %11, %18, s6;\n\t"
+		"madc.lo.cc.u32 s7, %11, %20, s7;\n\t"
+		"madc.hi.cc.u32 s8, %11, %20, s8;\n\t"
+		"madc.lo.cc.u32 s9, %11, %22, s9;\n\t"
+		"madc.hi.cc.u32 s10, %11, %22, s10;\n\t"
+		"addc.u32       s11, cn, 0;\n\t"
+		"mad.lo.cc.u32  s4, %11, %17, s4;\n\t"
+		"madc.hi.cc.u32 s5, %11, %17, s5;\n\t"
+		"madc.lo.cc.u32 s6, %11, %19, s6;\n\t"
+		"madc.hi.cc.u32 s7, %11, %19, s7;\n\t"
+		"madc.lo.cc.u32 s8, %11, %21, s8;\n\t"
+		"madc.hi.cc.u32 s9, %11, %21, s9;\n\t"
+		"madc.lo.cc.u32 s10, %11, %23, s10;\n\t"
+		"madc.hi.cc.u32 s11, %11, %23, s11;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 4: a[4] * b[0..7]
+		"mad.lo.cc.u32  s4, %12, %16, s4;\n\t"
+		"madc.hi.cc.u32 s5, %12, %16, s5;\n\t"
+		"madc.lo.cc.u32 s6, %12, %18, s6;\n\t"
+		"madc.hi.cc.u32 s7, %12, %18, s7;\n\t"
+		"madc.lo.cc.u32 s8, %12, %20, s8;\n\t"
+		"madc.hi.cc.u32 s9, %12, %20, s9;\n\t"
+		"madc.lo.cc.u32 s10, %12, %22, s10;\n\t"
+		"madc.hi.cc.u32 s11, %12, %22, s11;\n\t"
+		"addc.u32       s12, cn, 0;\n\t"
+		"mad.lo.cc.u32  s5, %12, %17, s5;\n\t"
+		"madc.hi.cc.u32 s6, %12, %17, s6;\n\t"
+		"madc.lo.cc.u32 s7, %12, %19, s7;\n\t"
+		"madc.hi.cc.u32 s8, %12, %19, s8;\n\t"
+		"madc.lo.cc.u32 s9, %12, %21, s9;\n\t"
+		"madc.hi.cc.u32 s10, %12, %21, s10;\n\t"
+		"madc.lo.cc.u32 s11, %12, %23, s11;\n\t"
+		"madc.hi.cc.u32 s12, %12, %23, s12;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 5: a[5] * b[0..7]
+		"mad.lo.cc.u32  s5, %13, %16, s5;\n\t"
+		"madc.hi.cc.u32 s6, %13, %16, s6;\n\t"
+		"madc.lo.cc.u32 s7, %13, %18, s7;\n\t"
+		"madc.hi.cc.u32 s8, %13, %18, s8;\n\t"
+		"madc.lo.cc.u32 s9, %13, %20, s9;\n\t"
+		"madc.hi.cc.u32 s10, %13, %20, s10;\n\t"
+		"madc.lo.cc.u32 s11, %13, %22, s11;\n\t"
+		"madc.hi.cc.u32 s12, %13, %22, s12;\n\t"
+		"addc.u32       s13, cn, 0;\n\t"
+		"mad.lo.cc.u32  s6, %13, %17, s6;\n\t"
+		"madc.hi.cc.u32 s7, %13, %17, s7;\n\t"
+		"madc.lo.cc.u32 s8, %13, %19, s8;\n\t"
+		"madc.hi.cc.u32 s9, %13, %19, s9;\n\t"
+		"madc.lo.cc.u32 s10, %13, %21, s10;\n\t"
+		"madc.hi.cc.u32 s11, %13, %21, s11;\n\t"
+		"madc.lo.cc.u32 s12, %13, %23, s12;\n\t"
+		"madc.hi.cc.u32 s13, %13, %23, s13;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 6: a[6] * b[0..7]
+		"mad.lo.cc.u32  s6, %14, %16, s6;\n\t"
+		"madc.hi.cc.u32 s7, %14, %16, s7;\n\t"
+		"madc.lo.cc.u32 s8, %14, %18, s8;\n\t"
+		"madc.hi.cc.u32 s9, %14, %18, s9;\n\t"
+		"madc.lo.cc.u32 s10, %14, %20, s10;\n\t"
+		"madc.hi.cc.u32 s11, %14, %20, s11;\n\t"
+		"madc.lo.cc.u32 s12, %14, %22, s12;\n\t"
+		"madc.hi.cc.u32 s13, %14, %22, s13;\n\t"
+		"addc.u32       s14, cn, 0;\n\t"
+		"mad.lo.cc.u32  s7, %14, %17, s7;\n\t"
+		"madc.hi.cc.u32 s8, %14, %17, s8;\n\t"
+		"madc.lo.cc.u32 s9, %14, %19, s9;\n\t"
+		"madc.hi.cc.u32 s10, %14, %19, s10;\n\t"
+		"madc.lo.cc.u32 s11, %14, %21, s11;\n\t"
+		"madc.hi.cc.u32 s12, %14, %21, s12;\n\t"
+		"madc.lo.cc.u32 s13, %14, %23, s13;\n\t"
+		"madc.hi.cc.u32 s14, %14, %23, s14;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 7: a[7] * b[0..7]
+		"mad.lo.cc.u32  s7, %15, %16, s7;\n\t"
+		"madc.hi.cc.u32 s8, %15, %16, s8;\n\t"
+		"madc.lo.cc.u32 s9, %15, %18, s9;\n\t"
+		"madc.hi.cc.u32 s10, %15, %18, s10;\n\t"
+		"madc.lo.cc.u32 s11, %15, %20, s11;\n\t"
+		"madc.hi.cc.u32 s12, %15, %20, s12;\n\t"
+		"madc.lo.cc.u32 s13, %15, %22, s13;\n\t"
+		"madc.hi.cc.u32 s14, %15, %22, s14;\n\t"
+		"addc.u32       s15, cn, 0;\n\t"
+		"mad.lo.cc.u32  s8, %15, %17, s8;\n\t"
+		"madc.hi.cc.u32 s9, %15, %17, s9;\n\t"
+		"madc.lo.cc.u32 s10, %15, %19, s10;\n\t"
+		"madc.hi.cc.u32 s11, %15, %19, s11;\n\t"
+		"madc.lo.cc.u32 s12, %15, %21, s12;\n\t"
+		"madc.hi.cc.u32 s13, %15, %21, s13;\n\t"
+		"madc.lo.cc.u32 s14, %15, %23, s14;\n\t"
+		"madc.hi.u32    s15, %15, %23, s15;\n\t"
+		// Secp256k1 9-IMAD reduction + branchless final carry fold
+		"mad.lo.cc.u32  s0, s8,  0x3D1, s0;\n\t"
+		"madc.hi.cc.u32 s1, s8,  0x3D1, s1;\n\t"
+		"madc.lo.cc.u32 s2, s10, 0x3D1, s2;\n\t"
+		"madc.hi.cc.u32 s3, s10, 0x3D1, s3;\n\t"
+		"madc.lo.cc.u32 s4, s12, 0x3D1, s4;\n\t"
+		"madc.hi.cc.u32 s5, s12, 0x3D1, s5;\n\t"
+		"madc.lo.cc.u32 s6, s14, 0x3D1, s6;\n\t"
+		"madc.hi.cc.u32 s7, s14, 0x3D1, s7;\n\t"
+		"addc.u32       t8, 0, 0;\n\t"
+		"mad.lo.cc.u32  s1, s9,  0x3D1, s1;\n\t"
+		"madc.hi.cc.u32 s2, s9,  0x3D1, s2;\n\t"
+		"madc.lo.cc.u32 s3, s11, 0x3D1, s3;\n\t"
+		"madc.hi.cc.u32 s4, s11, 0x3D1, s4;\n\t"
+		"madc.lo.cc.u32 s5, s13, 0x3D1, s5;\n\t"
+		"madc.hi.cc.u32 s6, s13, 0x3D1, s6;\n\t"
+		"madc.lo.cc.u32 s7, s15, 0x3D1, s7;\n\t"
+		"madc.hi.u32    t8, s15, 0x3D1, t8;\n\t"
+		"add.cc.u32     s1, s1, s8;\n\t"
+		"addc.cc.u32    s2, s2, s9;\n\t"
+		"addc.cc.u32    s3, s3, s10;\n\t"
+		"addc.cc.u32    s4, s4, s11;\n\t"
+		"addc.cc.u32    s5, s5, s12;\n\t"
+		"addc.cc.u32    s6, s6, s13;\n\t"
+		"addc.cc.u32    s7, s7, s14;\n\t"
+		"addc.cc.u32    t8, t8, s15;\n\t"
+		"addc.u32       t9, 0, 0;\n\t"
+		"mad.lo.cc.u32  s0, t8, 0x3D1, s0;\n\t"
+		"madc.hi.cc.u32 s1, t8, 0x3D1, s1;\n\t"
+		"addc.u32       cA, t9, 0;\n\t"
+		"mad.lo.u32     mid, t9, 0x3D1, t8;\n\t"
+		"add.cc.u32     s1, s1, mid;\n\t"
+		"addc.cc.u32    s2, s2, cA;\n\t"
+		"addc.cc.u32    s3, s3, 0;\n\t"
+		"addc.cc.u32    s4, s4, 0;\n\t"
+		"addc.cc.u32    s5, s5, 0;\n\t"
+		"addc.cc.u32    s6, s6, 0;\n\t"
+		"addc.cc.u32    s7, s7, 0;\n\t"
+		"addc.u32       cf, 0, 0;\n\t"
+		"mul.lo.u32     c0, cf, 0x3D1;\n\t"
+		"add.cc.u32     %0, s0, c0;\n\t"
+		"addc.cc.u32    %1, s1, cf;\n\t"
+		"addc.cc.u32    %2, s2, 0;\n\t"
+		"addc.cc.u32    %3, s3, 0;\n\t"
+		"addc.cc.u32    %4, s4, 0;\n\t"
+		"addc.cc.u32    %5, s5, 0;\n\t"
+		"addc.cc.u32    %6, s6, 0;\n\t"
+		"addc.u32       %7, s7, 0;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
+		  "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+	r[0] = r0; r[1] = r1; r[2] = r2; r[3] = r3;
+	r[4] = r4; r[5] = r5; r[6] = r6; r[7] = r7;
+}
+
+// Single-block branchless 32-bit inline PTX: r = (a * b + add) mod P in [0, 2^256-1] (73 IMAD.WIDE, 0 branches).
+__device__ __forceinline__ void MadModP_PTX(u32 r[8], const u32 a[8], const u32 b[8], const u32 add[8])
+{
+	u32 r0 = add[0], r1 = add[1], r2 = add[2], r3 = add[3];
+	u32 r4 = add[4], r5 = add[5], r6 = add[6], r7 = add[7];
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7;\n\t"
+		".reg .u32 s8, s9, s10, s11, s12, s13, s14, s15, cn, t8, t9, mid, cA, cf, c0;\n\t"
+		"mov.u32 s0, %0; mov.u32 s1, %1; mov.u32 s2, %2; mov.u32 s3, %3;\n\t"
+		"mov.u32 s4, %4; mov.u32 s5, %5; mov.u32 s6, %6; mov.u32 s7, %7;\n\t"
+		// Row 0: a[0] * b[0..7] + add[0..7]
+		"mad.lo.cc.u32  s0, %8, %16, s0;\n\t"
+		"madc.hi.cc.u32 s1, %8, %16, s1;\n\t"
+		"madc.lo.cc.u32 s2, %8, %18, s2;\n\t"
+		"madc.hi.cc.u32 s3, %8, %18, s3;\n\t"
+		"madc.lo.cc.u32 s4, %8, %20, s4;\n\t"
+		"madc.hi.cc.u32 s5, %8, %20, s5;\n\t"
+		"madc.lo.cc.u32 s6, %8, %22, s6;\n\t"
+		"madc.hi.cc.u32 s7, %8, %22, s7;\n\t"
+		"addc.u32       s8, 0, 0;\n\t"
+		"mad.lo.cc.u32  s1, %8, %17, s1;\n\t"
+		"madc.hi.cc.u32 s2, %8, %17, s2;\n\t"
+		"madc.lo.cc.u32 s3, %8, %19, s3;\n\t"
+		"madc.hi.cc.u32 s4, %8, %19, s4;\n\t"
+		"madc.lo.cc.u32 s5, %8, %21, s5;\n\t"
+		"madc.hi.cc.u32 s6, %8, %21, s6;\n\t"
+		"madc.lo.cc.u32 s7, %8, %23, s7;\n\t"
+		"madc.hi.cc.u32 s8, %8, %23, s8;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 1: a[1] * b[0..7]
+		"mad.lo.cc.u32  s1, %9, %16, s1;\n\t"
+		"madc.hi.cc.u32 s2, %9, %16, s2;\n\t"
+		"madc.lo.cc.u32 s3, %9, %18, s3;\n\t"
+		"madc.hi.cc.u32 s4, %9, %18, s4;\n\t"
+		"madc.lo.cc.u32 s5, %9, %20, s5;\n\t"
+		"madc.hi.cc.u32 s6, %9, %20, s6;\n\t"
+		"madc.lo.cc.u32 s7, %9, %22, s7;\n\t"
+		"madc.hi.cc.u32 s8, %9, %22, s8;\n\t"
+		"addc.u32       s9, cn, 0;\n\t"
+		"mad.lo.cc.u32  s2, %9, %17, s2;\n\t"
+		"madc.hi.cc.u32 s3, %9, %17, s3;\n\t"
+		"madc.lo.cc.u32 s4, %9, %19, s4;\n\t"
+		"madc.hi.cc.u32 s5, %9, %19, s5;\n\t"
+		"madc.lo.cc.u32 s6, %9, %21, s6;\n\t"
+		"madc.hi.cc.u32 s7, %9, %21, s7;\n\t"
+		"madc.lo.cc.u32 s8, %9, %23, s8;\n\t"
+		"madc.hi.cc.u32 s9, %9, %23, s9;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 2: a[2] * b[0..7]
+		"mad.lo.cc.u32  s2, %10, %16, s2;\n\t"
+		"madc.hi.cc.u32 s3, %10, %16, s3;\n\t"
+		"madc.lo.cc.u32 s4, %10, %18, s4;\n\t"
+		"madc.hi.cc.u32 s5, %10, %18, s5;\n\t"
+		"madc.lo.cc.u32 s6, %10, %20, s6;\n\t"
+		"madc.hi.cc.u32 s7, %10, %20, s7;\n\t"
+		"madc.lo.cc.u32 s8, %10, %22, s8;\n\t"
+		"madc.hi.cc.u32 s9, %10, %22, s9;\n\t"
+		"addc.u32       s10, cn, 0;\n\t"
+		"mad.lo.cc.u32  s3, %10, %17, s3;\n\t"
+		"madc.hi.cc.u32 s4, %10, %17, s4;\n\t"
+		"madc.lo.cc.u32 s5, %10, %19, s5;\n\t"
+		"madc.hi.cc.u32 s6, %10, %19, s6;\n\t"
+		"madc.lo.cc.u32 s7, %10, %21, s7;\n\t"
+		"madc.hi.cc.u32 s8, %10, %21, s8;\n\t"
+		"madc.lo.cc.u32 s9, %10, %23, s9;\n\t"
+		"madc.hi.cc.u32 s10, %10, %23, s10;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 3: a[3] * b[0..7]
+		"mad.lo.cc.u32  s3, %11, %16, s3;\n\t"
+		"madc.hi.cc.u32 s4, %11, %16, s4;\n\t"
+		"madc.lo.cc.u32 s5, %11, %18, s5;\n\t"
+		"madc.hi.cc.u32 s6, %11, %18, s6;\n\t"
+		"madc.lo.cc.u32 s7, %11, %20, s7;\n\t"
+		"madc.hi.cc.u32 s8, %11, %20, s8;\n\t"
+		"madc.lo.cc.u32 s9, %11, %22, s9;\n\t"
+		"madc.hi.cc.u32 s10, %11, %22, s10;\n\t"
+		"addc.u32       s11, cn, 0;\n\t"
+		"mad.lo.cc.u32  s4, %11, %17, s4;\n\t"
+		"madc.hi.cc.u32 s5, %11, %17, s5;\n\t"
+		"madc.lo.cc.u32 s6, %11, %19, s6;\n\t"
+		"madc.hi.cc.u32 s7, %11, %19, s7;\n\t"
+		"madc.lo.cc.u32 s8, %11, %21, s8;\n\t"
+		"madc.hi.cc.u32 s9, %11, %21, s9;\n\t"
+		"madc.lo.cc.u32 s10, %11, %23, s10;\n\t"
+		"madc.hi.cc.u32 s11, %11, %23, s11;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 4: a[4] * b[0..7]
+		"mad.lo.cc.u32  s4, %12, %16, s4;\n\t"
+		"madc.hi.cc.u32 s5, %12, %16, s5;\n\t"
+		"madc.lo.cc.u32 s6, %12, %18, s6;\n\t"
+		"madc.hi.cc.u32 s7, %12, %18, s7;\n\t"
+		"madc.lo.cc.u32 s8, %12, %20, s8;\n\t"
+		"madc.hi.cc.u32 s9, %12, %20, s9;\n\t"
+		"madc.lo.cc.u32 s10, %12, %22, s10;\n\t"
+		"madc.hi.cc.u32 s11, %12, %22, s11;\n\t"
+		"addc.u32       s12, cn, 0;\n\t"
+		"mad.lo.cc.u32  s5, %12, %17, s5;\n\t"
+		"madc.hi.cc.u32 s6, %12, %17, s6;\n\t"
+		"madc.lo.cc.u32 s7, %12, %19, s7;\n\t"
+		"madc.hi.cc.u32 s8, %12, %19, s8;\n\t"
+		"madc.lo.cc.u32 s9, %12, %21, s9;\n\t"
+		"madc.hi.cc.u32 s10, %12, %21, s10;\n\t"
+		"madc.lo.cc.u32 s11, %12, %23, s11;\n\t"
+		"madc.hi.cc.u32 s12, %12, %23, s12;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 5: a[5] * b[0..7]
+		"mad.lo.cc.u32  s5, %13, %16, s5;\n\t"
+		"madc.hi.cc.u32 s6, %13, %16, s6;\n\t"
+		"madc.lo.cc.u32 s7, %13, %18, s7;\n\t"
+		"madc.hi.cc.u32 s8, %13, %18, s8;\n\t"
+		"madc.lo.cc.u32 s9, %13, %20, s9;\n\t"
+		"madc.hi.cc.u32 s10, %13, %20, s10;\n\t"
+		"madc.lo.cc.u32 s11, %13, %22, s11;\n\t"
+		"madc.hi.cc.u32 s12, %13, %22, s12;\n\t"
+		"addc.u32       s13, cn, 0;\n\t"
+		"mad.lo.cc.u32  s6, %13, %17, s6;\n\t"
+		"madc.hi.cc.u32 s7, %13, %17, s7;\n\t"
+		"madc.lo.cc.u32 s8, %13, %19, s8;\n\t"
+		"madc.hi.cc.u32 s9, %13, %19, s9;\n\t"
+		"madc.lo.cc.u32 s10, %13, %21, s10;\n\t"
+		"madc.hi.cc.u32 s11, %13, %21, s11;\n\t"
+		"madc.lo.cc.u32 s12, %13, %23, s12;\n\t"
+		"madc.hi.cc.u32 s13, %13, %23, s13;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 6: a[6] * b[0..7]
+		"mad.lo.cc.u32  s6, %14, %16, s6;\n\t"
+		"madc.hi.cc.u32 s7, %14, %16, s7;\n\t"
+		"madc.lo.cc.u32 s8, %14, %18, s8;\n\t"
+		"madc.hi.cc.u32 s9, %14, %18, s9;\n\t"
+		"madc.lo.cc.u32 s10, %14, %20, s10;\n\t"
+		"madc.hi.cc.u32 s11, %14, %20, s11;\n\t"
+		"madc.lo.cc.u32 s12, %14, %22, s12;\n\t"
+		"madc.hi.cc.u32 s13, %14, %22, s13;\n\t"
+		"addc.u32       s14, cn, 0;\n\t"
+		"mad.lo.cc.u32  s7, %14, %17, s7;\n\t"
+		"madc.hi.cc.u32 s8, %14, %17, s8;\n\t"
+		"madc.lo.cc.u32 s9, %14, %19, s9;\n\t"
+		"madc.hi.cc.u32 s10, %14, %19, s10;\n\t"
+		"madc.lo.cc.u32 s11, %14, %21, s11;\n\t"
+		"madc.hi.cc.u32 s12, %14, %21, s12;\n\t"
+		"madc.lo.cc.u32 s13, %14, %23, s13;\n\t"
+		"madc.hi.cc.u32 s14, %14, %23, s14;\n\t"
+		"addc.u32       cn, 0, 0;\n\t"
+		// Row 7: a[7] * b[0..7]
+		"mad.lo.cc.u32  s7, %15, %16, s7;\n\t"
+		"madc.hi.cc.u32 s8, %15, %16, s8;\n\t"
+		"madc.lo.cc.u32 s9, %15, %18, s9;\n\t"
+		"madc.hi.cc.u32 s10, %15, %18, s10;\n\t"
+		"madc.lo.cc.u32 s11, %15, %20, s11;\n\t"
+		"madc.hi.cc.u32 s12, %15, %20, s12;\n\t"
+		"madc.lo.cc.u32 s13, %15, %22, s13;\n\t"
+		"madc.hi.cc.u32 s14, %15, %22, s14;\n\t"
+		"addc.u32       s15, cn, 0;\n\t"
+		"mad.lo.cc.u32  s8, %15, %17, s8;\n\t"
+		"madc.hi.cc.u32 s9, %15, %17, s9;\n\t"
+		"madc.lo.cc.u32 s10, %15, %19, s10;\n\t"
+		"madc.hi.cc.u32 s11, %15, %19, s11;\n\t"
+		"madc.lo.cc.u32 s12, %15, %21, s12;\n\t"
+		"madc.hi.cc.u32 s13, %15, %21, s13;\n\t"
+		"madc.lo.cc.u32 s14, %15, %23, s14;\n\t"
+		"madc.hi.u32    s15, %15, %23, s15;\n\t"
+		// Secp256k1 9-IMAD reduction + branchless final carry fold
+		"mad.lo.cc.u32  s0, s8,  0x3D1, s0;\n\t"
+		"madc.hi.cc.u32 s1, s8,  0x3D1, s1;\n\t"
+		"madc.lo.cc.u32 s2, s10, 0x3D1, s2;\n\t"
+		"madc.hi.cc.u32 s3, s10, 0x3D1, s3;\n\t"
+		"madc.lo.cc.u32 s4, s12, 0x3D1, s4;\n\t"
+		"madc.hi.cc.u32 s5, s12, 0x3D1, s5;\n\t"
+		"madc.lo.cc.u32 s6, s14, 0x3D1, s6;\n\t"
+		"madc.hi.cc.u32 s7, s14, 0x3D1, s7;\n\t"
+		"addc.u32       t8, 0, 0;\n\t"
+		"mad.lo.cc.u32  s1, s9,  0x3D1, s1;\n\t"
+		"madc.hi.cc.u32 s2, s9,  0x3D1, s2;\n\t"
+		"madc.lo.cc.u32 s3, s11, 0x3D1, s3;\n\t"
+		"madc.hi.cc.u32 s4, s11, 0x3D1, s4;\n\t"
+		"madc.lo.cc.u32 s5, s13, 0x3D1, s5;\n\t"
+		"madc.hi.cc.u32 s6, s13, 0x3D1, s6;\n\t"
+		"madc.lo.cc.u32 s7, s15, 0x3D1, s7;\n\t"
+		"madc.hi.u32    t8, s15, 0x3D1, t8;\n\t"
+		"add.cc.u32     s1, s1, s8;\n\t"
+		"addc.cc.u32    s2, s2, s9;\n\t"
+		"addc.cc.u32    s3, s3, s10;\n\t"
+		"addc.cc.u32    s4, s4, s11;\n\t"
+		"addc.cc.u32    s5, s5, s12;\n\t"
+		"addc.cc.u32    s6, s6, s13;\n\t"
+		"addc.cc.u32    s7, s7, s14;\n\t"
+		"addc.cc.u32    t8, t8, s15;\n\t"
+		"addc.u32       t9, 0, 0;\n\t"
+		"mad.lo.cc.u32  s0, t8, 0x3D1, s0;\n\t"
+		"madc.hi.cc.u32 s1, t8, 0x3D1, s1;\n\t"
+		"addc.u32       cA, t9, 0;\n\t"
+		"mad.lo.u32     mid, t9, 0x3D1, t8;\n\t"
+		"add.cc.u32     s1, s1, mid;\n\t"
+		"addc.cc.u32    s2, s2, cA;\n\t"
+		"addc.cc.u32    s3, s3, 0;\n\t"
+		"addc.cc.u32    s4, s4, 0;\n\t"
+		"addc.cc.u32    s5, s5, 0;\n\t"
+		"addc.cc.u32    s6, s6, 0;\n\t"
+		"addc.cc.u32    s7, s7, 0;\n\t"
+		"addc.u32       cf, 0, 0;\n\t"
+		"mul.lo.u32     c0, cf, 0x3D1;\n\t"
+		"add.cc.u32     %0, s0, c0;\n\t"
+		"addc.cc.u32    %1, s1, cf;\n\t"
+		"addc.cc.u32    %2, s2, 0;\n\t"
+		"addc.cc.u32    %3, s3, 0;\n\t"
+		"addc.cc.u32    %4, s4, 0;\n\t"
+		"addc.cc.u32    %5, s5, 0;\n\t"
+		"addc.cc.u32    %6, s6, 0;\n\t"
+		"addc.u32       %7, s7, 0;\n\t"
+		"}\n\t"
+		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3),
+		  "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
+		  "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+	r[0] = r0; r[1] = r1; r[2] = r2; r[3] = r3;
+	r[4] = r4; r[5] = r5; r[6] = r6; r[7] = r7;
+}
+
+// Optimal full-symmetry branchless 45-IMAD SqrAddModP_PTX: r = (a^2 + ad[0..8]) mod P in [0, 2^256-1].
+// Uses 28 off-diagonal products + double + add ad[0..8] + 8 diagonals + 9-IMAD reduction + branchless carry fold.
+__device__ __forceinline__ void SqrAddModP_PTX(u32 r[8], const u32 a[8], const u32 ad[9])
+{
+	u32 r0, r1, r2, r3, r4, r5, r6, r7;
+	asm(
+		"{\n\t"
+		".reg .u32 e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, pe1, pe2;\n\t"
+		".reg .u32 o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15;\n\t"
+		".reg .u32 po1, po2, po3, t8, t9, mid, cA, cf, c0;\n\t"
+		// Phase 1A: 12 even-sum off-diagonal products
+		"mul.lo.u32     e2,  %8,  %10;\n\t" "mul.hi.u32     e3,  %8,  %10;\n\t"
+		"mul.lo.u32     e4,  %8,  %12;\n\t" "mul.hi.u32     e5,  %8,  %12;\n\t"
+		"mul.lo.u32     e6,  %8,  %14;\n\t" "mul.hi.u32     e7,  %8,  %14;\n\t"
+		"mul.lo.u32     e8,  %9,  %15;\n\t" "mul.hi.u32     e9,  %9,  %15;\n\t"
+		"mul.lo.u32     e10, %11, %15;\n\t" "mul.hi.u32     e11, %11, %15;\n\t"
+		"mul.lo.u32     e12, %13, %15;\n\t" "mul.hi.u32     e13, %13, %15;\n\t"
+
+		"mad.lo.cc.u32  e4,  %9,  %11, e4;\n\t"  "madc.hi.cc.u32 e5,  %9,  %11, e5;\n\t"
+		"madc.lo.cc.u32 e6,  %9,  %13, e6;\n\t"  "madc.hi.cc.u32 e7,  %9,  %13, e7;\n\t"
+		"madc.lo.cc.u32 e8,  %10, %14, e8;\n\t"  "madc.hi.cc.u32 e9,  %10, %14, e9;\n\t"
+		"madc.lo.cc.u32 e10, %12, %14, e10;\n\t" "madc.hi.cc.u32 e11, %12, %14, e11;\n\t"
+		"addc.u32       pe1, 0, 0;\n\t"
+
+		"mad.lo.cc.u32  e6,  %10, %12, e6;\n\t"  "madc.hi.cc.u32 e7,  %10, %12, e7;\n\t"
+		"madc.lo.cc.u32 e8,  %11, %13, e8;\n\t"  "madc.hi.cc.u32 e9,  %11, %13, e9;\n\t"
+		"addc.u32       pe2, 0, 0;\n\t"
+
+		"add.cc.u32     e10, e10, pe2;\n\t"
+		"addc.cc.u32    e11, e11, 0;\n\t"
+		"addc.cc.u32    e12, e12, pe1;\n\t"
+		"addc.u32       e13, e13, 0;\n\t"
+
+		// Phase 1B: 16 odd-sum off-diagonal products
+		"mul.lo.u32     o1,  %8,  %9;\n\t"  "mul.hi.u32     o2,  %8,  %9;\n\t"
+		"mul.lo.u32     o3,  %8,  %11;\n\t" "mul.hi.u32     o4,  %8,  %11;\n\t"
+		"mul.lo.u32     o5,  %8,  %13;\n\t" "mul.hi.u32     o6,  %8,  %13;\n\t"
+		"mul.lo.u32     o7,  %8,  %15;\n\t" "mul.hi.u32     o8,  %8,  %15;\n\t"
+		"mul.lo.u32     o9,  %10, %15;\n\t" "mul.hi.u32     o10, %10, %15;\n\t"
+		"mul.lo.u32     o11, %12, %15;\n\t" "mul.hi.u32     o12, %12, %15;\n\t"
+		"mul.lo.u32     o13, %14, %15;\n\t" "mul.hi.u32     o14, %14, %15;\n\t"
+
+		"mad.lo.cc.u32  o3,  %9,  %10, o3;\n\t"  "madc.hi.cc.u32 o4,  %9,  %10, o4;\n\t"
+		"madc.lo.cc.u32 o5,  %9,  %12, o5;\n\t"  "madc.hi.cc.u32 o6,  %9,  %12, o6;\n\t"
+		"madc.lo.cc.u32 o7,  %9,  %14, o7;\n\t"  "madc.hi.cc.u32 o8,  %9,  %14, o8;\n\t"
+		"madc.lo.cc.u32 o9,  %11, %14, o9;\n\t"  "madc.hi.cc.u32 o10, %11, %14, o10;\n\t"
+		"madc.lo.cc.u32 o11, %13, %14, o11;\n\t" "madc.hi.cc.u32 o12, %13, %14, o12;\n\t"
+		"addc.u32       po1, 0, 0;\n\t"
+
+		"mad.lo.cc.u32  o5,  %10, %11, o5;\n\t"  "madc.hi.cc.u32 o6,  %10, %11, o6;\n\t"
+		"madc.lo.cc.u32 o7,  %10, %13, o7;\n\t"  "madc.hi.cc.u32 o8,  %10, %13, o8;\n\t"
+		"madc.lo.cc.u32 o9,  %12, %13, o9;\n\t"  "madc.hi.cc.u32 o10, %12, %13, o10;\n\t"
+		"addc.u32       po2, 0, 0;\n\t"
+
+		"mad.lo.cc.u32  o7,  %11, %12, o7;\n\t"  "madc.hi.cc.u32 o8,  %11, %12, o8;\n\t"
+		"addc.u32       po3, 0, 0;\n\t"
+
+		"add.cc.u32     o9,  o9,  po3;\n\t"
+		"addc.cc.u32    o10, o10, 0;\n\t"
+		"addc.cc.u32    o11, o11, po2;\n\t"
+		"addc.cc.u32    o12, o12, 0;\n\t"
+		"addc.cc.u32    o13, o13, po1;\n\t"
+		"addc.u32       o14, o14, 0;\n\t"
+
+		// Phase 1C: Merge even + odd off-diagonals
+		"add.cc.u32     o2,  o2,  e2;\n\t"
+		"addc.cc.u32    o3,  o3,  e3;\n\t"
+		"addc.cc.u32    o4,  o4,  e4;\n\t"
+		"addc.cc.u32    o5,  o5,  e5;\n\t"
+		"addc.cc.u32    o6,  o6,  e6;\n\t"
+		"addc.cc.u32    o7,  o7,  e7;\n\t"
+		"addc.cc.u32    o8,  o8,  e8;\n\t"
+		"addc.cc.u32    o9,  o9,  e9;\n\t"
+		"addc.cc.u32    o10, o10, e10;\n\t"
+		"addc.cc.u32    o11, o11, e11;\n\t"
+		"addc.cc.u32    o12, o12, e12;\n\t"
+		"addc.cc.u32    o13, o13, e13;\n\t"
+		"addc.u32       o14, o14, 0;\n\t"
+
+		// Phase 2A: Double off-diagonals and add ad[1..8]
+		"add.cc.u32     o1,  o1,  o1;\n\t"
+		"addc.cc.u32    o2,  o2,  o2;\n\t"
+		"addc.cc.u32    o3,  o3,  o3;\n\t"
+		"addc.cc.u32    o4,  o4,  o4;\n\t"
+		"addc.cc.u32    o5,  o5,  o5;\n\t"
+		"addc.cc.u32    o6,  o6,  o6;\n\t"
+		"addc.cc.u32    o7,  o7,  o7;\n\t"
+		"addc.cc.u32    o8,  o8,  o8;\n\t"
+		"addc.cc.u32    o9,  o9,  o9;\n\t"
+		"addc.cc.u32    o10, o10, o10;\n\t"
+		"addc.cc.u32    o11, o11, o11;\n\t"
+		"addc.cc.u32    o12, o12, o12;\n\t"
+		"addc.cc.u32    o13, o13, o13;\n\t"
+		"addc.cc.u32    o14, o14, o14;\n\t"
+		"addc.u32       o15, 0,   0;\n\t"
+
+		"add.cc.u32     o1,  o1,  %17;\n\t"
+		"addc.cc.u32    o2,  o2,  %18;\n\t"
+		"addc.cc.u32    o3,  o3,  %19;\n\t"
+		"addc.cc.u32    o4,  o4,  %20;\n\t"
+		"addc.cc.u32    o5,  o5,  %21;\n\t"
+		"addc.cc.u32    o6,  o6,  %22;\n\t"
+		"addc.cc.u32    o7,  o7,  %23;\n\t"
+		"addc.cc.u32    o8,  o8,  %24;\n\t"
+		"addc.cc.u32    o9,  o9,  0;\n\t"
+		"addc.cc.u32    o10, o10, 0;\n\t"
+		"addc.cc.u32    o11, o11, 0;\n\t"
+		"addc.cc.u32    o12, o12, 0;\n\t"
+		"addc.cc.u32    o13, o13, 0;\n\t"
+		"addc.cc.u32    o14, o14, 0;\n\t"
+		"addc.u32       o15, o15, 0;\n\t"
+
+		// Phase 2B: Add 8 diagonal squares a[i]*a[i]
+		"mad.lo.cc.u32  o0,  %8,  %8,  %16;\n\t" "madc.hi.cc.u32 o1,  %8,  %8,  o1;\n\t"
+		"madc.lo.cc.u32 o2,  %9,  %9,  o2;\n\t"  "madc.hi.cc.u32 o3,  %9,  %9,  o3;\n\t"
+		"madc.lo.cc.u32 o4,  %10, %10, o4;\n\t"  "madc.hi.cc.u32 o5,  %10, %10, o5;\n\t"
+		"madc.lo.cc.u32 o6,  %11, %11, o6;\n\t"  "madc.hi.cc.u32 o7,  %11, %11, o7;\n\t"
+		"madc.lo.cc.u32 o8,  %12, %12, o8;\n\t"  "madc.hi.cc.u32 o9,  %12, %12, o9;\n\t"
+		"madc.lo.cc.u32 o10, %13, %13, o10;\n\t" "madc.hi.cc.u32 o11, %13, %13, o11;\n\t"
+		"madc.lo.cc.u32 o12, %14, %14, o12;\n\t" "madc.hi.cc.u32 o13, %14, %14, o13;\n\t"
+		"madc.lo.cc.u32 o14, %15, %15, o14;\n\t" "madc.hi.u32    o15, %15, %15, o15;\n\t"
+
+		// Phase 3: Secp256k1 9-IMAD reduction + branchless final carry fold
+		"mad.lo.cc.u32  o0, o8,  0x3D1, o0;\n\t"
+		"madc.hi.cc.u32 o1, o8,  0x3D1, o1;\n\t"
+		"madc.lo.cc.u32 o2, o10, 0x3D1, o2;\n\t"
+		"madc.hi.cc.u32 o3, o10, 0x3D1, o3;\n\t"
+		"madc.lo.cc.u32 o4, o12, 0x3D1, o4;\n\t"
+		"madc.hi.cc.u32 o5, o12, 0x3D1, o5;\n\t"
+		"madc.lo.cc.u32 o6, o14, 0x3D1, o6;\n\t"
+		"madc.hi.cc.u32 o7, o14, 0x3D1, o7;\n\t"
+		"addc.u32       t8, 0, 0;\n\t"
+		"mad.lo.cc.u32  o1, o9,  0x3D1, o1;\n\t"
+		"madc.hi.cc.u32 o2, o9,  0x3D1, o2;\n\t"
+		"madc.lo.cc.u32 o3, o11, 0x3D1, o3;\n\t"
+		"madc.hi.cc.u32 o4, o11, 0x3D1, o4;\n\t"
+		"madc.lo.cc.u32 o5, o13, 0x3D1, o5;\n\t"
+		"madc.hi.cc.u32 o6, o13, 0x3D1, o6;\n\t"
+		"madc.lo.cc.u32 o7, o15, 0x3D1, o7;\n\t"
+		"madc.hi.u32    t8, o15, 0x3D1, t8;\n\t"
+		"add.cc.u32     o1, o1, o8;\n\t"
+		"addc.cc.u32    o2, o2, o9;\n\t"
+		"addc.cc.u32    o3, o3, o10;\n\t"
+		"addc.cc.u32    o4, o4, o11;\n\t"
+		"addc.cc.u32    o5, o5, o12;\n\t"
+		"addc.cc.u32    o6, o6, o13;\n\t"
+		"addc.cc.u32    o7, o7, o14;\n\t"
+		"addc.cc.u32    t8, t8, o15;\n\t"
+		"addc.u32       t9, 0, 0;\n\t"
+		"mad.lo.cc.u32  o0, t8, 0x3D1, o0;\n\t"
+		"madc.hi.cc.u32 o1, t8, 0x3D1, o1;\n\t"
+		"addc.u32       cA, t9, 0;\n\t"
+		"mad.lo.u32     mid, t9, 0x3D1, t8;\n\t"
+		"add.cc.u32     o1, o1, mid;\n\t"
+		"addc.cc.u32    o2, o2, cA;\n\t"
+		"addc.cc.u32    o3, o3, 0;\n\t"
+		"addc.cc.u32    o4, o4, 0;\n\t"
+		"addc.cc.u32    o5, o5, 0;\n\t"
+		"addc.cc.u32    o6, o6, 0;\n\t"
+		"addc.cc.u32    o7, o7, 0;\n\t"
+		"addc.u32       cf, 0, 0;\n\t"
+		"mul.lo.u32     c0, cf, 0x3D1;\n\t"
+		"add.cc.u32     %0, o0, c0;\n\t"
+		"addc.cc.u32    %1, o1, cf;\n\t"
+		"addc.cc.u32    %2, o2, 0;\n\t"
+		"addc.cc.u32    %3, o3, 0;\n\t"
+		"addc.cc.u32    %4, o4, 0;\n\t"
+		"addc.cc.u32    %5, o5, 0;\n\t"
+		"addc.cc.u32    %6, o6, 0;\n\t"
+		"addc.u32       %7, o7, 0;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(ad[0]), "r"(ad[1]), "r"(ad[2]), "r"(ad[3]),
+		  "r"(ad[4]), "r"(ad[5]), "r"(ad[6]), "r"(ad[7]), "r"(ad[8])
+	);
+	r[0] = r0; r[1] = r1; r[2] = r2; r[3] = r3;
+	r[4] = r4; r[5] = r5; r[6] = r6; r[7] = r7;
+}
+
+// Optimal full-symmetry 45-IMAD SqrModP_PTX: r = a^2 mod P.
+__device__ __forceinline__ void SqrModP_PTX(u32 r[8], const u32 a[8])
+{
+	const u32 zero9[9] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+	SqrAddModP_PTX(r, a, zero9);
+}
+
+// Single-block PTX 288-bit helpers for InvModP_PTX_Inline (all use internal s0..s8 -> zero aliasing risk)
+__device__ __forceinline__ void add_288_ptx(u32 res[9], const u32 a[9], const u32 b[9])
+{
+	u32 r0, r1, r2, r3, r4, r5, r6, r7, r8;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7, s8;\n\t"
+		"add.cc.u32  s0, %9,  %18;\n\t"
+		"addc.cc.u32 s1, %10, %19;\n\t"
+		"addc.cc.u32 s2, %11, %20;\n\t"
+		"addc.cc.u32 s3, %12, %21;\n\t"
+		"addc.cc.u32 s4, %13, %22;\n\t"
+		"addc.cc.u32 s5, %14, %23;\n\t"
+		"addc.cc.u32 s6, %15, %24;\n\t"
+		"addc.cc.u32 s7, %16, %25;\n\t"
+		"addc.u32    s8, %17, %26;\n\t"
+		"mov.u32 %0, s0; mov.u32 %1, s1; mov.u32 %2, s2; mov.u32 %3, s3;\n\t"
+		"mov.u32 %4, s4; mov.u32 %5, s5; mov.u32 %6, s6; mov.u32 %7, s7; mov.u32 %8, s8;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7), "=r"(r8)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+		  "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]), "r"(a[8]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
+		  "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7]), "r"(b[8])
+	);
+	res[0] = r0; res[1] = r1; res[2] = r2; res[3] = r3;
+	res[4] = r4; res[5] = r5; res[6] = r6; res[7] = r7; res[8] = r8;
+}
+
+__device__ __forceinline__ void neg_288_ptx(u32 res[9])
+{
+	asm(
+		"sub.cc.u32  %0, 0, %0;\n\t"
+		"subc.cc.u32 %1, 0, %1;\n\t"
+		"subc.cc.u32 %2, 0, %2;\n\t"
+		"subc.cc.u32 %3, 0, %3;\n\t"
+		"subc.cc.u32 %4, 0, %4;\n\t"
+		"subc.cc.u32 %5, 0, %5;\n\t"
+		"subc.cc.u32 %6, 0, %6;\n\t"
+		"subc.cc.u32 %7, 0, %7;\n\t"
+		"subc.u32    %8, 0, %8;\n\t"
+		: "+r"(res[0]), "+r"(res[1]), "+r"(res[2]), "+r"(res[3]),
+		  "+r"(res[4]), "+r"(res[5]), "+r"(res[6]), "+r"(res[7]), "+r"(res[8])
+	);
+}
+
+__device__ __forceinline__ void mul_288_by_i32_ptx(u32 res[9], const u32 v[9], int ival32)
+{
+	u32 m = (u32)(ival32 < 0 ? -ival32 : ival32);
+	u32 r0, r1, r2, r3, r4, r5, r6, r7, r8;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7, s8;\n\t"
+		"mul.lo.u32     s0, %9,  %18;\n\t" "mul.hi.u32     s1, %9,  %18;\n\t"
+		"mul.lo.u32     s2, %11, %18;\n\t" "mul.hi.u32     s3, %11, %18;\n\t"
+		"mul.lo.u32     s4, %13, %18;\n\t" "mul.hi.u32     s5, %13, %18;\n\t"
+		"mul.lo.u32     s6, %15, %18;\n\t" "mul.hi.u32     s7, %15, %18;\n\t"
+		"mad.lo.cc.u32  s1, %10, %18, s1;\n\t"
+		"madc.hi.cc.u32 s2, %10, %18, s2;\n\t"
+		"madc.lo.cc.u32 s3, %12, %18, s3;\n\t"
+		"madc.hi.cc.u32 s4, %12, %18, s4;\n\t"
+		"madc.lo.cc.u32 s5, %14, %18, s5;\n\t"
+		"madc.hi.cc.u32 s6, %14, %18, s6;\n\t"
+		"madc.lo.cc.u32 s7, %16, %18, s7;\n\t"
+		"madc.hi.u32    s8, %16, %18, 0;\n\t"
+		"mad.lo.u32     s8, %17, %18, s8;\n\t"
+		"mov.u32 %0, s0; mov.u32 %1, s1; mov.u32 %2, s2; mov.u32 %3, s3;\n\t"
+		"mov.u32 %4, s4; mov.u32 %5, s5; mov.u32 %6, s6; mov.u32 %7, s7; mov.u32 %8, s8;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7), "=r"(r8)
+		: "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]),
+		  "r"(v[4]), "r"(v[5]), "r"(v[6]), "r"(v[7]), "r"(v[8]),
+		  "r"(m)
+	);
+	res[0] = r0; res[1] = r1; res[2] = r2; res[3] = r3;
+	res[4] = r4; res[5] = r5; res[6] = r6; res[7] = r7; res[8] = r8;
+	if (ival32 < 0)
+		neg_288_ptx(res);
+}
+
+__device__ __forceinline__ void mul_P_by_32_ptx(u32 res[9], u32 val)
+{
+	u32 r0, r1, r2, r3, r4, r5, r6, r7, r8;
+	asm(
+		"{\n\t"
+		".reg .u32 s0, s1, s2, s3, s4, s5, s6, s7, s8, t0, t1, t2;\n\t"
+		"mul.lo.u32  t0, %9, 0x3D1;\n\t"
+		"mul.hi.u32  t1, %9, 0x3D1;\n\t"
+		"add.cc.u32  t1, t1, %9;\n\t"
+		"addc.u32    t2, 0, 0;\n\t"
+		"sub.cc.u32  s0, 0, t0;\n\t"
+		"subc.cc.u32 s1, 0, t1;\n\t"
+		"subc.cc.u32 s2, 0, t2;\n\t"
+		"subc.cc.u32 s3, 0, 0;\n\t"
+		"subc.cc.u32 s4, 0, 0;\n\t"
+		"subc.cc.u32 s5, 0, 0;\n\t"
+		"subc.cc.u32 s6, 0, 0;\n\t"
+		"subc.cc.u32 s7, 0, 0;\n\t"
+		"subc.u32    s8, %9, 0;\n\t"
+		"mov.u32 %0, s0; mov.u32 %1, s1; mov.u32 %2, s2; mov.u32 %3, s3;\n\t"
+		"mov.u32 %4, s4; mov.u32 %5, s5; mov.u32 %6, s6; mov.u32 %7, s7; mov.u32 %8, s8;\n\t"
+		"}\n\t"
+		: "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+		  "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7), "=r"(r8)
+		: "r"(val)
+	);
+	res[0] = r0; res[1] = r1; res[2] = r2; res[3] = r3;
+	res[4] = r4; res[5] = r5; res[6] = r6; res[7] = r7; res[8] = r8;
+}
+
+__device__ __forceinline__ void add_288_P_ptx(u32 res[9])
+{
+	asm(
+		"add.cc.u32  %0, %0, 0xFFFFFC2F;\n\t"
+		"addc.cc.u32 %1, %1, 0xFFFFFFFE;\n\t"
+		"addc.cc.u32 %2, %2, 0xFFFFFFFF;\n\t"
+		"addc.cc.u32 %3, %3, 0xFFFFFFFF;\n\t"
+		"addc.cc.u32 %4, %4, 0xFFFFFFFF;\n\t"
+		"addc.cc.u32 %5, %5, 0xFFFFFFFF;\n\t"
+		"addc.cc.u32 %6, %6, 0xFFFFFFFF;\n\t"
+		"addc.cc.u32 %7, %7, 0xFFFFFFFF;\n\t"
+		"addc.u32    %8, %8, 0;\n\t"
+		: "+r"(res[0]), "+r"(res[1]), "+r"(res[2]), "+r"(res[3]),
+		  "+r"(res[4]), "+r"(res[5]), "+r"(res[6]), "+r"(res[7]), "+r"(res[8])
+	);
+}
+
+__device__ __forceinline__ void sub_288_P_ptx(u32 res[9])
+{
+	asm(
+		"sub.cc.u32  %0, %0, 0xFFFFFC2F;\n\t"
+		"subc.cc.u32 %1, %1, 0xFFFFFFFE;\n\t"
+		"subc.cc.u32 %2, %2, 0xFFFFFFFF;\n\t"
+		"subc.cc.u32 %3, %3, 0xFFFFFFFF;\n\t"
+		"subc.cc.u32 %4, %4, 0xFFFFFFFF;\n\t"
+		"subc.cc.u32 %5, %5, 0xFFFFFFFF;\n\t"
+		"subc.cc.u32 %6, %6, 0xFFFFFFFF;\n\t"
+		"subc.cc.u32 %7, %7, 0xFFFFFFFF;\n\t"
+		"subc.u32    %8, %8, 0;\n\t"
+		: "+r"(res[0]), "+r"(res[1]), "+r"(res[2]), "+r"(res[3]),
+		  "+r"(res[4]), "+r"(res[5]), "+r"(res[6]), "+r"(res[7]), "+r"(res[8])
+	);
+}
+
+// Fast single-block PTX 30-bit Bernstein-Yang divstep modular inversion mod P.
+// res must have 9 u32 elements; returns canonical res[0..7] in [0, P-1] with res[8] = 0.
+__device__ __forceinline__ void InvModP_PTX_Inline(u32 res[9])
+{
+	int matrix[4], _val, _modp, index, cnt, mx, kbnt;
+	u32 modp[9];
+	u32 val[9];
+	u32 a[9];
+	u32 tmp0[9], tmp1[9], tmp2[9], tmp3[9];
+
+	modp[0] = 0xFFFFFC2Fu; modp[1] = 0xFFFFFFFEu;
+	modp[2] = 0xFFFFFFFFu; modp[3] = 0xFFFFFFFFu;
+	modp[4] = 0xFFFFFFFFu; modp[5] = 0xFFFFFFFFu;
+	modp[6] = 0xFFFFFFFFu; modp[7] = 0xFFFFFFFFu;
+	modp[8] = 0u;
+	res[8] = 0u;
+	val[0] = res[0]; val[1] = res[1]; val[2] = res[2]; val[3] = res[3];
+	val[4] = res[4]; val[5] = res[5]; val[6] = res[6]; val[7] = res[7];
+	val[8] = 0u;
+
+	if ((val[0] | val[1] | val[2] | val[3] | val[4] | val[5] | val[6] | val[7]) == 0u)
+		return;
+
+	matrix[0] = matrix[3] = 1;
+	matrix[1] = matrix[2] = 0;
+	kbnt = -1;
+	_val = (int)res[0];
+	_modp = (int)0xFFFFFC2Fu;
+	index = __ffs(_val | 0x40000000) - 1;
+	APPLY_DIV_SHIFT();
+	cnt = 30 - index;
+	while (cnt > 0)
+	{
+		if (kbnt < 0)
+			DO_INV_STEP();
+		mx = (kbnt + 1 < cnt) ? 31 - kbnt : 32 - cnt;
+		i32 mul = (-_modp * _val) & 7;
+		mul &= (int)(0xFFFFFFFFu >> mx);
+		_val += _modp * mul;
+		matrix[2] += matrix[0] * mul;
+		matrix[3] += matrix[1] * mul;
+		index = __ffs(_val | (1 << cnt)) - 1;
+		APPLY_DIV_SHIFT();
+		cnt -= index;
+	}
+	mul_288_by_i32_ptx(tmp0, modp, matrix[0]);
+	mul_288_by_i32_ptx(tmp1, val, matrix[1]);
+	mul_288_by_i32_ptx(tmp2, modp, matrix[2]);
+	mul_288_by_i32_ptx(tmp3, val, matrix[3]);
+	add_288_ptx(modp, tmp0, tmp1);
+	shiftR_288_by_30(modp);
+	add_288_ptx(val, tmp2, tmp3);
+	shiftR_288_by_30(val);
+	set_288_i32(tmp1, matrix[1]);
+	set_288_i32(tmp3, matrix[3]);
+	mul_P_by_32_ptx(res, (tmp1[0] * 0xD2253531u) & 0x3FFFFFFFu);
+	add_288_ptx(res, res, tmp1);
+	shiftR_288_by_30(res);
+	mul_P_by_32_ptx(a, (tmp3[0] * 0xD2253531u) & 0x3FFFFFFFu);
+	add_288_ptx(a, a, tmp3);
+	shiftR_288_by_30(a);
+
+	while (1)
+	{
+		matrix[0] = matrix[3] = 1;
+		matrix[1] = matrix[2] = 0;
+		_val = (int)val[0];
+		_modp = (int)modp[0];
+		index = __ffs(_val | 0x40000000) - 1;
+		APPLY_DIV_SHIFT();
+		cnt = 30 - index;
+		while (cnt > 0)
+		{
+			if (kbnt < 0)
+				DO_INV_STEP();
+			mx = (kbnt + 1 < cnt) ? 31 - kbnt : 32 - cnt;
+			i32 mul = (-_modp * _val) & 7;
+			mul &= (int)(0xFFFFFFFFu >> mx);
+			_val += _modp * mul;
+			matrix[2] += matrix[0] * mul;
+			matrix[3] += matrix[1] * mul;
+			index = __ffs(_val | (1 << cnt)) - 1;
+			APPLY_DIV_SHIFT();
+			cnt -= index;
+		}
+		mul_288_by_i32_ptx(tmp0, modp, matrix[0]);
+		mul_288_by_i32_ptx(tmp1, val, matrix[1]);
+		mul_288_by_i32_ptx(tmp2, modp, matrix[2]);
+		mul_288_by_i32_ptx(tmp3, val, matrix[3]);
+		add_288_ptx(modp, tmp0, tmp1);
+		shiftR_288_by_30(modp);
+		add_288_ptx(val, tmp2, tmp3);
+		shiftR_288_by_30(val);
+		mul_288_by_i32_ptx(tmp0, res, matrix[0]);
+		mul_288_by_i32_ptx(tmp1, a, matrix[1]);
+
+		if ((val[0] | val[1] | val[2] | val[3] | val[4] | val[5] | val[6] | val[7]) == 0u)
+			break;
+
+		mul_288_by_i32_ptx(tmp2, res, matrix[2]);
+		mul_288_by_i32_ptx(tmp3, a, matrix[3]);
+		mul_P_by_32_ptx(res, ((tmp0[0] + tmp1[0]) * 0xD2253531u) & 0x3FFFFFFFu);
+		add_288_ptx(res, res, tmp0);
+		add_288_ptx(res, res, tmp1);
+		shiftR_288_by_30(res);
+		mul_P_by_32_ptx(a, ((tmp2[0] + tmp3[0]) * 0xD2253531u) & 0x3FFFFFFFu);
+		add_288_ptx(a, a, tmp2);
+		add_288_ptx(a, a, tmp3);
+		shiftR_288_by_30(a);
+	}
+	mul_P_by_32_ptx(res, ((tmp0[0] + tmp1[0]) * 0xD2253531u) & 0x3FFFFFFFu);
+	add_288_ptx(res, res, tmp0);
+	add_288_ptx(res, res, tmp1);
+	shiftR_288_by_30(res);
+	if ((int)modp[8] < 0)
+		neg_288_ptx(res);
+	while ((int)res[8] < 0)
+		add_288_P_ptx(res);
+	while ((int)res[8] > 0)
+		sub_288_P_ptx(res);
+	CanonP_PTX(res);
+}
+
+
+

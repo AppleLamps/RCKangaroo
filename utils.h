@@ -150,6 +150,7 @@ public:
 	u64 GetBlockCnt();
 	bool LoadFromFile(char* fn);
 	bool SaveToFile(char* fn);
+	bool SaveTamesToFile(char* fn, u64 max_blocks = 0, u64* out_saved = NULL, u64* out_merged = NULL, u32* out_max_weight = NULL);
 
 	inline void PrefetchBucket(const u8* data) const
 	{

@@ -6,6 +6,8 @@
 
 #include <iostream>
 #include <stdlib.h>
+#include <cmath>
+#include <algorithm>
 #include "cuda_runtime.h"
 #include "cuda.h"
 
@@ -16,9 +18,168 @@ void CallGpuKernelGen(TKparams Kparams, cudaStream_t stream = 0);
 void CallGpuKernelA(TKparams Kparams, cudaStream_t stream = 0);
 void CallGpuKernelB(TKparams Kparams, cudaStream_t stream = 0);
 void CallGpuKernelC(TKparams Kparams, cudaStream_t stream = 0);
+int GetTurboPTXSmInvCnt(int mpCnt, int major, int minor);
+cudaError_t CallGpuKernelAB_TurboPTX(TKparams Kparams, int sm_inv_cnt, cudaStream_t stream = 0);
 
 void AddPointsToList(u32* data, int cnt, u32 KangCnt, u64 ops_cnt, int JumperInd);
 extern bool gGenMode; //tames generation mode
+
+// Verified aliasing-free Balanced Mod-12 OPT profile (K_ideal = 1.0259, 64 bins on [0,N) and 192 bins on [0,3N))
+static const double Q12_A0_E = 0.2073481369;
+static const double Q12_A0_O = 0.0758740783;
+static const double Q12_A1   = 0.3845006743;
+
+static const double Q12_CDF1[65] = {
+	0.0000000000, 0.0418461658, 0.0797768783, 0.1165797214, 0.1528566689, 0.1686985526, 0.1686986014, 0.1718239303,
+	0.1922338234, 0.2225141709, 0.2535345090, 0.2830649617, 0.3026583430, 0.3311054802, 0.3635712194, 0.3963475549,
+	0.4270067475, 0.4530007806, 0.4534486756, 0.4534486757, 0.4534486758, 0.4534486758, 0.4534486758, 0.4534486758,
+	0.4534486765, 0.4536886554, 0.4613617769, 0.4803459934, 0.4804325055, 0.4805819015, 0.4898123924, 0.4983160098,
+	0.5000000000, 0.5016839902, 0.5101876076, 0.5194180985, 0.5195674945, 0.5196540066, 0.5386382231, 0.5463113446,
+	0.5465513235, 0.5465513242, 0.5465513242, 0.5465513242, 0.5465513242, 0.5465513243, 0.5465513244, 0.5469992194,
+	0.5729932525, 0.6036524451, 0.6364287806, 0.6688945198, 0.6973416570, 0.7169350383, 0.7464654910, 0.7774858291,
+	0.8077661766, 0.8281760697, 0.8313013986, 0.8313014474, 0.8471433311, 0.8834202786, 0.9202231217, 0.9581538342,
+	1.0000000000
+};
+
+static const double Q12_CDF3[193] = {
+	0.0000000000, 0.0000000000, 0.0000000000, 0.0000000000, 0.0000000000, 0.0000000000, 0.0000000000, 0.0000000000,
+	0.0000000000, 0.0000000069, 0.0002218797, 0.0004458308, 0.0004665316, 0.0076443057, 0.0145171607, 0.0211666272,
+	0.0337618089, 0.0463354201, 0.0587419550, 0.0697138535, 0.0805180272, 0.0911558723, 0.0949916242, 0.0987741715,
+	0.1024683570, 0.1025243666, 0.1026328198, 0.1030527358, 0.1036731509, 0.1047137545, 0.1061439464, 0.1085548214,
+	0.1109805984, 0.1132287844, 0.1191534801, 0.1248906020, 0.1305487760, 0.1328018060, 0.1351088868, 0.1376424194,
+	0.1383862671, 0.1387655454, 0.1389560002, 0.1389567224, 0.1389567410, 0.1389567410, 0.1389575581, 0.1389575581,
+	0.1389575581, 0.1393632730, 0.1393871408, 0.1393871533, 0.1484124083, 0.1574892119, 0.1667760612, 0.1765874217,
+	0.1867251436, 0.1968852660, 0.2068252685, 0.2164229058, 0.2259936376, 0.2358585532, 0.2459332858, 0.2561856948,
+	0.2667341124, 0.2773343235, 0.2880426508, 0.2988548833, 0.3096348439, 0.3205526116, 0.3315152691, 0.3422134141,
+	0.3525118556, 0.3623673129, 0.3720936157, 0.3817814909, 0.3885835750, 0.3952817430, 0.4018964109, 0.4040296323,
+	0.4058920546, 0.4074405047, 0.4161246912, 0.4247901123, 0.4333137808, 0.4417499983, 0.4500152163, 0.4579236968,
+	0.4620876176, 0.4659156881, 0.4694559316, 0.4731821577, 0.4768865738, 0.4805683561, 0.4869094857, 0.4933979296,
+	0.5000000000, 0.5066020704, 0.5130905143, 0.5194316439, 0.5231134262, 0.5268178423, 0.5305440684, 0.5340843119,
+	0.5379123824, 0.5420763032, 0.5499847837, 0.5582500017, 0.5666862192, 0.5752098877, 0.5838753088, 0.5925594953,
+	0.5941079454, 0.5959703677, 0.5981035891, 0.6047182570, 0.6114164250, 0.6182185091, 0.6279063843, 0.6376326871,
+	0.6474881444, 0.6577865859, 0.6684847309, 0.6794473884, 0.6903651561, 0.7011451167, 0.7119573492, 0.7226656765,
+	0.7332658876, 0.7438143052, 0.7540667142, 0.7641414468, 0.7740063624, 0.7835770942, 0.7931747315, 0.8031147340,
+	0.8132748564, 0.8234125783, 0.8332239388, 0.8425107881, 0.8515875917, 0.8606128467, 0.8606128592, 0.8606367270,
+	0.8610424419, 0.8610424419, 0.8610424419, 0.8610432590, 0.8610432590, 0.8610432776, 0.8610439998, 0.8612344546,
+	0.8616137329, 0.8623575806, 0.8648911132, 0.8671981940, 0.8694512240, 0.8751093980, 0.8808465199, 0.8867712156,
+	0.8890194016, 0.8914451786, 0.8938560536, 0.8952862455, 0.8963268491, 0.8969472642, 0.8973671802, 0.8974756334,
+	0.8975316430, 0.9012258285, 0.9050083758, 0.9088441277, 0.9194819728, 0.9302861465, 0.9412580450, 0.9536645799,
+	0.9662381911, 0.9788333728, 0.9854828393, 0.9923556943, 0.9995334684, 0.9995541692, 0.9997781203, 0.9999999931,
+	1.0000000000, 1.0000000000, 1.0000000000, 1.0000000000, 1.0000000000, 1.0000000000, 1.0000000000, 1.0000000000,
+	1.0000000000
+};
+
+void GetHerdBounds(u32 KangCnt, int herd_mode, u32& tame0e_end, u32& tame_end, u32& wild1_end)
+{
+	if (herd_mode == HERD_TAMES_GEN)
+	{
+		tame0e_end = KangCnt;
+		tame_end = KangCnt;
+		wild1_end = KangCnt;
+	}
+	else if (herd_mode == HERD_TAMES_SOLVE)
+	{
+		tame0e_end = 0;
+		tame_end = 0;
+		wild1_end = KangCnt;
+	}
+	else if (herd_mode == HERD_MOD12)
+	{
+		tame0e_end = (u32)std::llround((double)KangCnt * Q12_A0_E);
+		tame_end = (u32)std::llround((double)KangCnt * (Q12_A0_E + Q12_A0_O));
+		wild1_end = (u32)std::llround((double)KangCnt * (Q12_A0_E + Q12_A0_O + Q12_A1));
+		if (tame0e_end > tame_end) tame0e_end = tame_end;
+		if (tame_end > wild1_end) tame_end = wild1_end;
+		if (wild1_end > KangCnt) wild1_end = KangCnt;
+	}
+	else // HERD_SOTA2
+	{
+		tame0e_end = KangCnt / 3;
+		tame_end = KangCnt / 3;
+		wild1_end = KangCnt;
+	}
+}
+
+static inline int SampleBinFromCDF(const double* cdf, int num_bins, std::mt19937_64& rng)
+{
+	double u = (double)(rng() >> 11) * (1.0 / 9007199254740992.0);
+	const double* it = std::upper_bound(cdf, cdf + num_bins + 1, u);
+	int idx = (int)(it - cdf) - 1;
+	if (idx < 0) idx = 0;
+	if (idx >= num_bins) idx = num_bins - 1;
+	return idx;
+}
+
+static inline EcInt SampleKangDistance(u32 idx, int Range, int herd_mode,
+                                       u32 tame0e_end, u32 tame_end, u32 wild1_end,
+                                       EcInt& x32, EcInt& WildRange, EcInt& tame_w12,
+                                       std::mt19937_64& rng)
+{
+	EcInt d;
+	if (herd_mode == HERD_TAMES_GEN)
+	{
+		d.RndMax(x32, rng);
+		if (d.IsZero()) d.Set(1);
+	}
+	else if (herd_mode == HERD_TAMES_SOLVE)
+	{
+		d.RndMax(WildRange, rng);
+		d.data[0] &= 0xFFFFFFFFFFFFFFFEull;
+		if (d.IsZero()) d.Set(2);
+	}
+	else if (herd_mode == HERD_MOD12)
+	{
+		if (idx < tame0e_end)
+		{
+			d.RndMax(tame_w12, rng);
+			d.SnapModU32(12u, 9u);
+		}
+		else if (idx < tame_end)
+		{
+			u32 r0 = ((idx - tame0e_end) & 1u) ? 0u : 6u;
+			d.RndMax(tame_w12, rng);
+			d.SnapModU32(12u, r0);
+			if (d.IsZero()) d.Set(12);
+		}
+		else if (idx < wild1_end)
+		{
+			static const u32 R1[3] = {1u, 5u, 9u};
+			u32 r1 = R1[(idx - tame_end) % 3u];
+			int bin = SampleBinFromCDF(Q12_CDF1, 64, rng);
+			EcInt off;
+			off.RndBits(Range - 6, rng);
+			d.Set((u64)bin);
+			d.ShiftLeft(Range - 6);
+			d.Add(off);
+			d.SnapModU32(12u, r1);
+		}
+		else
+		{
+			int bin = SampleBinFromCDF(Q12_CDF3, 192, rng);
+			EcInt off;
+			off.RndBits(Range - 6, rng);
+			d.Set((u64)bin);
+			d.ShiftLeft(Range - 6);
+			d.Add(off);
+			d.SnapModU32(12u, 3u);
+		}
+	}
+	else // HERD_SOTA2
+	{
+		if (idx < tame_end)
+		{
+			d.RndMax(x32, rng);
+			if (d.IsZero()) d.Set(1);
+		}
+		else
+		{
+			d.RndMax(WildRange, rng);
+			d.data[0] &= 0xFFFFFFFFFFFFFFFEull;
+			if (d.IsZero()) d.Set(2);
+		}
+	}
+	return d;
+}
 
 RCGpuKang::RCGpuKang()
 {
@@ -50,6 +211,8 @@ RCGpuKang::RCGpuKang()
 	JumperInd = 0;
 	Failed = false;
 	Is5xxx = false;
+	UseTurboPTX = false;
+	HerdModeVal = HERD_MOD12;
 	sm_inv_cnt = 0;
 	memset(dbg, 0, sizeof(dbg));
 }
@@ -97,12 +260,12 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	Kparams.KernelA_LDS_Size = 98 * 1024;
 	Kparams.KernelB_LDS_Size = 48 * 1024;
 	Kparams.KernelC_LDS_Size = 96 * JMP_CNT;
-	Kparams.IsGenMode = gGenMode;
+	Kparams.IsGenMode = (HerdModeVal == HERD_TAMES_GEN) || gGenMode;
 	Kparams.dp_mask = (u32)((1ull << DP) - 1);
 	Kparams.iter_cnt = STEP_CNT;
 	Kparams.StopThr = (int)(0.5 * (Kparams.BlockCnt * 8)); //at the end, work will be stopped when number of finished producers is higher than this value. Must be <(WarpCnt-32)
 
-	if (sm_inv_cnt)
+	if (sm_inv_cnt && !UseTurboPTX)
 	{
 		char path[500];
 		path[0] = 0;
@@ -528,34 +691,39 @@ void RCGpuKang::DoRestartKangs()
 		return;
 	}
 
-	EcInt WildRange, x32;
+	EcInt WildRange, x32, tame_w12;
 	x32.Set(1);
 	x32.ShiftLeft(Range - 5);
 	WildRange.Set(0);
 	for (int i = 0; i < 32 + 2; i++) // +2 to smooth edges, PntToSolve must be RealPntToSolve+x32
 		WildRange.Add(x32);
+	tame_w12.Set(1);
+	tame_w12.ShiftLeft(Range - 7); // N/128 for Mod-12 Tame cloud
+
+	u32 tame0e_end, tame_end, wild1_end;
+	GetHerdBounds((u32)KangCnt, HerdModeVal, tame0e_end, tame_end, wild1_end);
+	u64 seed = GetRndU64() ^ ((u64)(CudaIndex + 1) * 0xBF58476D1CE4E5B9ull);
+	std::mt19937_64 local_rng(seed);
 
 	cudaError_t err;
 	for (int i = 0; i < (int)lsToRestart.size(); i++)
 	{
 		int KangInd = lsToRestart[i];
 
-		EcInt d;
-		if (KangInd < KangCnt / 3)
-			d.RndMax(x32); //TAME kangs
-		else
-		{
-			d.RndMax(WildRange);
-			d.data[0] &= 0xFFFFFFFFFFFFFFFE; //must be even
-		}
-		memcpy(RndPnts[KangInd].priv, d.data, 32);
+		EcInt d = SampleKangDistance((u32)KangInd, Range, HerdModeVal,
+		                             tame0e_end, tame_end, wild1_end,
+		                             x32, WildRange, tame_w12, local_rng);
+		memcpy(RndPnts[KangInd].priv, d.data, 24);
+		RndPnts[KangInd].priv[3] = 0;
 
 #ifdef DEBUG_MODE
 		EcPoint pnt = ec.MultiplyG_Fast(d);
 #else
 		EcPoint pnt = ec.MultiplyG(d);
 #endif
-		if (KangInd >= KangCnt / 3)
+		if ((u32)KangInd >= wild1_end)
+			pnt = ec.AddPoints(pnt, PntWild3);
+		else if ((u32)KangInd >= tame_end)
 			pnt = ec.AddPoints(pnt, PntWild);
 		pnt.SaveToBuffer64((u8*)RndPnts[KangInd].x);
 
@@ -590,28 +758,26 @@ void RCGpuKang::DoRestartKangs()
 
 void RCGpuKang::GenerateRndDistances()
 {
-	EcInt WildRange, x32;
+	EcInt WildRange, x32, tame_w12;
 	x32.Set(1);
 	x32.ShiftLeft(Range - 5);
 	WildRange.Set(0);
 	for (int i = 0; i < 32 + 2; i++) // +2 to smooth edges, PntToSolve must be RealPntToSolve+x32
 		WildRange.Add(x32);
+	tame_w12.Set(1);
+	tame_w12.ShiftLeft(Range - 7); // N/128 for Mod-12 Tame cloud
 
 	// Lock-free per-GPU PRNG seeded once from global rng (eliminates ~1M mutex lock/unlocks per GPU)
 	u64 seed = GetRndU64() ^ ((u64)(CudaIndex + 1) * 0x9E3779B97F4A7C15ull);
 	std::mt19937_64 local_rng(seed);
-	int tame_end = KangCnt / 3;
+	u32 tame0e_end, tame_end, wild1_end;
+	GetHerdBounds((u32)KangCnt, HerdModeVal, tame0e_end, tame_end, wild1_end);
 
-	for (int i = 0; i < KangCnt; i++)
+	for (u32 i = 0; i < (u32)KangCnt; i++)
 	{
-		EcInt d;
-		if (i < tame_end)
-			d.RndMax(x32, local_rng); //TAME kangs
-		else
-		{
-			d.RndMax(WildRange, local_rng);
-			d.data[0] &= 0xFFFFFFFFFFFFFFFE; //must be even
-		}
+		EcInt d = SampleKangDistance(i, Range, HerdModeVal,
+		                             tame0e_end, tame_end, wild1_end,
+		                             x32, WildRange, tame_w12, local_rng);
 		memcpy(RndPnts[i].priv, d.data, 24);
 		RndPnts[i].priv[3] = 0;
 	}
@@ -633,28 +799,49 @@ bool RCGpuKang::Start()
 	NegPntHalfRange = PntHalfRange;
 	NegPntHalfRange.y.NegModP();
 
-	PntWild = PntToSolve; //to smooth edges PntToSolve = RealPnt+x32 (added in caller)
-	PntWild.y.NegModP(); //negate
+	PntWild = PntToSolve; //in SOTA2/-tames PntToSolve = RealPnt+x32; in Mod-12 PntToSolve = RealPnt
+	PntWild.y.NegModP(); //negate (-Q)
+	if (HerdModeVal == HERD_MOD12)
+	{
+		EcPoint p2 = ec.DoublePoint(PntToSolve);
+		PntWild3 = ec.AddPoints(p2, PntToSolve);
+		PntWild3.y.NegModP(); //negate (-3*Q)
+	}
+	else
+	{
+		PntWild3 = PntWild;
+	}
 
 	RndPnts = (TPointPriv*)malloc((size_t)KangCnt * 96);
 	GenerateRndDistances();
 
 	//calc start points on GPU
 	u8 buf_PntWild[64];
+	u8 buf_PntWild3[64];
 	PntWild.SaveToBuffer64(buf_PntWild);
-	int tame_end = KangCnt / 3;
+	PntWild3.SaveToBuffer64(buf_PntWild3);
+	u32 tame0e_end, tame_end, wild1_end;
+	GetHerdBounds((u32)KangCnt, HerdModeVal, tame0e_end, tame_end, wild1_end);
 
 	u8* gpu_pnts = (u8*)malloc(96ull * KangCnt);
 	u8* gx = gpu_pnts;
 	u8* gy = gpu_pnts + 32ull * KangCnt;
 	u8* gd = gpu_pnts + 64ull * KangCnt;
 
-	memset(gx, 0, 32ull * tame_end);
-	memset(gy, 0, 32ull * tame_end);
-	for (int i = tame_end; i < KangCnt; i++)
+	if (tame_end > 0)
+	{
+		memset(gx, 0, 32ull * tame_end);
+		memset(gy, 0, 32ull * tame_end);
+	}
+	for (u32 i = tame_end; i < wild1_end; i++)
 	{
 		memcpy(gx + 32ull * i, buf_PntWild, 32);
 		memcpy(gy + 32ull * i, buf_PntWild + 32, 32);
+	}
+	for (u32 i = wild1_end; i < (u32)KangCnt; i++)
+	{
+		memcpy(gx + 32ull * i, buf_PntWild3, 32);
+		memcpy(gy + 32ull * i, buf_PntWild3 + 32, 32);
 	}
 	for (int i = 0; i < KangCnt; i++)
 		memcpy(gd + 32ull * i, RndPnts[i].priv, 32);
@@ -693,8 +880,10 @@ int RCGpuKang::Dbg_CheckKangs()
 	u64* dists = (u64*)malloc((size_t)Kparams.KangCnt * 32);
 	cudaMemcpy(kangs, Kparams.L2, (size_t)Kparams.KangCnt * 64, cudaMemcpyDeviceToHost);
 	cudaMemcpy(dists, Kparams.dists, (size_t)Kparams.KangCnt * 32, cudaMemcpyDeviceToHost);
+	u32 tame0e_end, tame_end, wild1_end;
+	GetHerdBounds((u32)KangCnt, HerdModeVal, tame0e_end, tame_end, wild1_end);
 	int res = 0;
-	for (int i = 0; i < KangCnt; i++)
+	for (u32 i = 0; i < (u32)KangCnt; i++)
 	{
 		EcPoint Pnt, p;
 		memcpy(Pnt.x.data, &kangs[i * 4 + 0], 32);
@@ -713,7 +902,9 @@ int RCGpuKang::Dbg_CheckKangs()
 		p = ec.MultiplyG_Fast(dist);
 		if (neg)
 			p.y.NegModP();
-		if (i >= KangCnt / 3)
+		if (i >= wild1_end)
+			p = ec.AddPoints(PntWild3, p);
+		else if (i >= tame_end)
 			p = ec.AddPoints(PntWild, p);
 		if (!p.IsEqual(Pnt))
 			res++;
@@ -804,8 +995,22 @@ void RCGpuKang::Execute()
 		cudaMemsetAsync(Kparams.DPTable, 0, (size_t)KangCnt * sizeof(u32), stream_compute);
 		cudaMemsetAsync(Kparams.LoopedKangs, 0, 8, stream_compute);
 
-		if (sm_inv_cnt) //use turbo asm kernels
-			Asm_CallGpuKernelAB();
+		if (sm_inv_cnt)
+		{
+			if (UseTurboPTX)
+			{
+				cudaMemsetAsync(((u8*)Kparams.L2) + 96ull * Kparams.KangCnt, 0, Inv_DataSize, stream_compute);
+				cudaError_t perr = CallGpuKernelAB_TurboPTX(Kparams, sm_inv_cnt, stream_compute);
+				if (perr != cudaSuccess)
+				{
+					printf("GPU %d, CallGpuKernelAB_TurboPTX failed: %s\r\n", CudaIndex, cudaGetErrorString(perr));
+					gTotalErrors++;
+					break;
+				}
+			}
+			else
+				Asm_CallGpuKernelAB();
+		}
 		else
 		{
 			CallGpuKernelA(Kparams, stream_compute);

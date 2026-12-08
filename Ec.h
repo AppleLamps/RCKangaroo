@@ -35,6 +35,9 @@ public:
 
 	void Mul_u64(EcInt& val, u64 multiplier);
 	void Mul_i64(EcInt& val, i64 multiplier);
+	u32 ModU32(u32 div) const;
+	u32 DivU32(u32 div);
+	void SnapModU32(u32 mod, u32 r);
 
 	void AddModP(EcInt& val);
 	void SubModP(EcInt& val);

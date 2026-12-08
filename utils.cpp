@@ -461,6 +461,131 @@ bool TFastBase::SaveToFile(char* fn)
 	return true;
 }
 
+bool TFastBase::SaveTamesToFile(char* fn, u64 max_blocks, u64* out_saved, u64* out_merged, u32* out_max_weight)
+{
+	u64 hist[256];
+	memset(hist, 0, sizeof(hist));
+	u64 merged_hits = 0;
+	u32 max_w = 0;
+
+	// Pass 1: O(M) histogram of Heavy-Tree weights stored in record byte [DB_REC_LEN - 1]
+	for (int i = 0; i < 256; i++)
+		for (int j = 0; j < 256; j++)
+			for (int k = 0; k < 256; k++)
+			{
+				const TListRec* list = &lists[i][j][k];
+				if (!list->cnt)
+					continue;
+				const u32* arr = list->capacity ? list->data : list->inline_data;
+				for (int m = 0; m < list->cnt; m++)
+				{
+					const u8* ptr = (const u8*)mps[i].GetRecPtr(arr[m]);
+					u8 w = ptr[DB_REC_LEN - 1];
+					hist[w]++;
+					if (w > 1)
+						merged_hits += (u64)(w - 1);
+					if (w > max_w)
+						max_w = w;
+				}
+			}
+
+	bool prune = (max_blocks > 0) && (totalBlocks > max_blocks);
+	int cut_w = 0;
+	u64 tie_budget = 0;
+	if (prune)
+	{
+		u64 acc = 0;
+		for (int w = 255; w >= 0; w--)
+		{
+			if (acc + hist[w] >= max_blocks)
+			{
+				cut_w = w;
+				tie_budget = max_blocks - acc;
+				break;
+			}
+			acc += hist[w];
+		}
+	}
+
+	FILE* fp = fopen(fn, "wb");
+	if (!fp)
+		return false;
+	BufferedFileWriter writer(fp);
+	if (!writer.Write(Header, sizeof(Header)))
+	{
+		fclose(fp);
+		return false;
+	}
+
+	u64 saved_cnt = 0;
+	std::vector<const u8*> keep_ptrs;
+	u8 rec_buf[DB_REC_LEN];
+
+	for (int i = 0; i < 256; i++)
+		for (int j = 0; j < 256; j++)
+			for (int k = 0; k < 256; k++)
+			{
+				const TListRec* list = &lists[i][j][k];
+				if (!list->cnt)
+				{
+					u16 zero = 0;
+					if (!writer.Write(&zero, 2))
+					{
+						fclose(fp);
+						return false;
+					}
+					continue;
+				}
+				const u32* arr = list->capacity ? list->data : list->inline_data;
+				keep_ptrs.clear();
+				for (int m = 0; m < list->cnt; m++)
+				{
+					const u8* ptr = (const u8*)mps[i].GetRecPtr(arr[m]);
+					if (prune)
+					{
+						int w = (int)ptr[DB_REC_LEN - 1];
+						if (w < cut_w)
+							continue;
+						if (w == cut_w)
+						{
+							if (tie_budget == 0)
+								continue;
+							tie_budget--;
+						}
+					}
+					keep_ptrs.push_back(ptr);
+				}
+				u16 out_cnt = (u16)keep_ptrs.size();
+				if (!writer.Write(&out_cnt, 2))
+				{
+					fclose(fp);
+					return false;
+				}
+				for (size_t m = 0; m < keep_ptrs.size(); m++)
+				{
+					memcpy(rec_buf, keep_ptrs[m], DB_REC_LEN);
+					rec_buf[DB_REC_LEN - 1] = TAME; // normalize saved type to TAME (0)
+					if (!writer.Write(rec_buf, DB_REC_LEN))
+					{
+						fclose(fp);
+						return false;
+					}
+				}
+				saved_cnt += out_cnt;
+			}
+
+	if (!writer.Flush())
+	{
+		fclose(fp);
+		return false;
+	}
+	fclose(fp);
+	if (out_saved) *out_saved = saved_cnt;
+	if (out_merged) *out_merged = merged_hits;
+	if (out_max_weight) *out_max_weight = max_w;
+	return true;
+}
+
 bool IsFileExist(char* fn)
 {
 	FILE* fp = fopen(fn, "rb");

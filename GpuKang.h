@@ -11,6 +11,17 @@
 #include "CallCubin.h"
 
 #define STATS_WND_SIZE	16
+#define WILD3			2  // Wild3 kangs (c = 3) for Balanced Mod-12
+
+enum HerdMode
+{
+	HERD_SOTA2 = 0,
+	HERD_MOD12 = 1,
+	HERD_TAMES_GEN = 2,
+	HERD_TAMES_SOLVE = 3
+};
+
+void GetHerdBounds(u32 KangCnt, int herd_mode, u32& tame0e_end, u32& tame_end, u32& wild1_end);
 
 struct EcJMP
 {
@@ -60,6 +71,7 @@ private:
 	EcJMP* EcJumps3;
 
 	EcPoint PntWild;
+	EcPoint PntWild3;
 
 	int cur_stats_ind;
 	int SpeedStats[STATS_WND_SIZE];
@@ -90,6 +102,8 @@ public:
 	bool Failed;
 
 	bool Is5xxx;
+	bool UseTurboPTX;
+	int HerdModeVal;
 	int sm_inv_cnt; //number of SMs used for inverse calculation
 
 	int CalcKangCnt();
