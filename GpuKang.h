@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include "Ec.h"
 #include "CallCubin.h"
 
@@ -36,10 +37,19 @@ private:
 
 	CriticalSection cr;
 	std::vector<int> lsToRestart; //list of kangs to restart
+	std::atomic<bool> hasRestarts;
 	void DoRestartKangs();
 
-	u32* DPs_out;
+	u32* DPs_out_dev[2];
+	u32* DPs_out_host[2];
+	u32* DPs_cnt_host[2];
+	bool DPs_pinned;
 	TKparams Kparams;
+
+	cudaStream_t stream_compute;
+	cudaStream_t stream_xfer;
+	cudaEvent_t ev_kernelB[2];
+	cudaEvent_t ev_cnt[2];
 
 	EcInt HalfRange;
 	EcPoint PntHalfRange;
@@ -64,9 +74,15 @@ private:
 #endif
 
 	TCubinCall cc;
+	CUfunction fnKernelA;
+	CUfunction fnKernelB;
 	void Asm_CallGpuKernelAB();
 public:
+	RCGpuKang();
+	~RCGpuKang();
+
 	int persistingL2CacheMaxSize;
+	int accessPolicyMaxWindowSize;
 	int CudaIndex; //gpu index in cuda
 	int mpCnt;
 	int KangCnt;

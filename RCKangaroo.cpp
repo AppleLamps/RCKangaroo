@@ -113,6 +113,7 @@ void InitGpus()
 		GpuKangs[GpuCnt] = new RCGpuKang();
 		GpuKangs[GpuCnt]->CudaIndex = i;
 		GpuKangs[GpuCnt]->persistingL2CacheMaxSize = deviceProp.persistingL2CacheMaxSize;
+		GpuKangs[GpuCnt]->accessPolicyMaxWindowSize = deviceProp.accessPolicyMaxWindowSize;
 		GpuKangs[GpuCnt]->mpCnt = deviceProp.multiProcessorCount;
 		GpuKangs[GpuCnt]->JumperInd = GpuCnt;
 
@@ -152,14 +153,16 @@ void* kang_thr_proc(void* data)
 #endif
 void AddPointsToList(u32* data, int pnt_cnt, u32 KangCnt, u64 ops_cnt, int JumperInd)
 {
+	(void)JumperInd;
+	const u32 tame_thr = KangCnt / 3;
 	for (int i = 0; i < pnt_cnt; i++) //convert KangInd to KangType
 	{
 		u32* p = data + (GPU_DP_SIZE / 4) * i;
-		int KangInd = p[10];
-		p[10] = (KangInd < KangCnt / 3) ? TAME : WILD;
+		u32 KangInd = p[10];
+		p[10] = (KangInd < tame_thr) ? TAME : WILD;
 
 		//optional: restart kang after DP
-		//GpuKangs[JumperInd]->ToRestartKangaroo(KangInd);
+		//GpuKangs[JumperInd]->ToRestartKangaroo((int)KangInd);
 	}
 	csAddPoints.Enter();
 	if (PntIndex + pnt_cnt >= MAX_CNT_LIST)
@@ -168,7 +171,7 @@ void AddPointsToList(u32* data, int pnt_cnt, u32 KangCnt, u64 ops_cnt, int Jumpe
 		printf("DPs buffer overflow, some points lost, increase DP value!\r\n");
 		return;
 	}
-	memcpy(pPntList + GPU_DP_SIZE * PntIndex, data, pnt_cnt * GPU_DP_SIZE);
+	memcpy(pPntList + (size_t)GPU_DP_SIZE * PntIndex, data, (size_t)pnt_cnt * GPU_DP_SIZE);
 	PntIndex += pnt_cnt;
 	PntTotalOps += ops_cnt;
 	csAddPoints.Leave();
@@ -176,6 +179,7 @@ void AddPointsToList(u32* data, int pnt_cnt, u32 KangCnt, u64 ops_cnt, int Jumpe
 
 bool Collision_SOTA(EcPoint& pnt, EcInt t, int TameType, EcInt w, int WildType, bool IsNeg)
 {
+	(void)WildType;
 	if (IsNeg)
 		t.Neg();
 	if (TameType == TAME)
@@ -209,24 +213,41 @@ bool Collision_SOTA(EcPoint& pnt, EcInt t, int TameType, EcInt w, int WildType, 
 	}
 }
 
-void CheckNewPoints()
+bool CheckNewPoints()
 {
 	csAddPoints.Enter();
 	if (!PntIndex)
 	{
 		csAddPoints.Leave();
-		return;
+		return false;
 	}
 
+	// O(1) buffer swap under lock instead of copying megabytes while blocking GPU threads
 	int cnt = PntIndex;
-	memcpy(pPntList2, pPntList, GPU_DP_SIZE * cnt);
+	u8* tmp_ptr = pPntList;
+	pPntList = pPntList2;
+	pPntList2 = tmp_ptr;
 	PntIndex = 0;
 	csAddPoints.Leave();
 
+	const int PF_DIST1 = 32;
+	const int PF_DIST2 = 16;
+	int prime1 = (cnt < PF_DIST1) ? cnt : PF_DIST1;
+	for (int j = 0; j < prime1; j++)
+		db.PrefetchBucket(pPntList2 + (size_t)j * GPU_DP_SIZE);
+	int prime2 = (cnt < PF_DIST2) ? cnt : PF_DIST2;
+	for (int j = 0; j < prime2; j++)
+		db.PrefetchBucketData(pPntList2 + (size_t)j * GPU_DP_SIZE);
+
 	for (int i = 0; i < cnt; i++)
 	{
+		if (i + PF_DIST1 < cnt)
+			db.PrefetchBucket(pPntList2 + (size_t)(i + PF_DIST1) * GPU_DP_SIZE);
+		if (i + PF_DIST2 < cnt)
+			db.PrefetchBucketData(pPntList2 + (size_t)(i + PF_DIST2) * GPU_DP_SIZE);
+
 		DBRec nrec;
-		u8* p = pPntList2 + i * GPU_DP_SIZE;
+		u8* p = pPntList2 + (size_t)i * GPU_DP_SIZE;
 		memcpy(nrec.x, p, 12);
 		memcpy(nrec.d, p + 16, 22);
 		nrec.type = gGenMode ? TAME : p[40];
@@ -248,7 +269,10 @@ void CheckNewPoints()
 					continue;
 
 				//if it's wild, we can find the key from the same type if distances are different
-				if (*(u64*)pref->d == *(u64*)nrec.d)
+				u64 pd0, nd0;
+				memcpy(&pd0, pref->d, 8);
+				memcpy(&nd0, nrec.d, 8);
+				if (pd0 == nd0)
 					continue;
 				//else
 				//	ToLog("key found by same wild");
@@ -286,6 +310,7 @@ void CheckNewPoints()
 			break;
 		}
 	}
+	return true;
 }
 
 void ShowStats(u64 tm_start, double exp_ops, double dp_val)
@@ -444,11 +469,11 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
 
 #ifdef _WIN32
 	HANDLE thr_handles[MAX_GPU_CNT];
+	u32 ThreadID;
 #else
 	pthread_t thr_handles[MAX_GPU_CNT];
 #endif
 
-	u32 ThreadID;
 	gSolved = false;
 	ThrCnt = GpuCnt;
 	for (int i = 0; i < GpuCnt; i++)
@@ -463,8 +488,8 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
 	u64 tm_stats = GetTickCount64();
 	while (!gSolved)
 	{
-		CheckNewPoints();
-		Sleep(10);
+		if (!CheckNewPoints())
+			Sleep(1);
 		if (GetTickCount64() - tm_stats > 10 * 1000)
 		{
 			ShowStats(tm0, ops, dp_val);
@@ -545,6 +570,11 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-dp") == 0)
 		{
+			if (ci >= argc)
+			{
+				printf("error: missed value after -dp option\r\n");
+				return false;
+			}
 			int val = atoi(argv[ci]);
 			ci++;
 			if ((val < 14) || (val > 60))
@@ -557,6 +587,11 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-range") == 0)
 		{
+			if (ci >= argc)
+			{
+				printf("error: missed value after -range option\r\n");
+				return false;
+			}
 			int val = atoi(argv[ci]);
 			ci++;
 			if ((val < 32) || (val > 170))
@@ -568,7 +603,12 @@ bool ParseCommandLine(int argc, char* argv[])
 		}
 		else
 		if (strcmp(argument, "-start") == 0)
-		{	
+		{
+			if (ci >= argc)
+			{
+				printf("error: missed value after -start option\r\n");
+				return false;
+			}
 			if (!gStart.SetHexStr(argv[ci]))
 			{
 				printf("error: invalid value for -start option\r\n");
@@ -580,6 +620,11 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-pubkey") == 0)
 		{
+			if (ci >= argc)
+			{
+				printf("error: missed value after -pubkey option\r\n");
+				return false;
+			}
 			if (!gPubKey.SetHexStr(argv[ci]))
 			{
 				printf("error: invalid value for -pubkey option\r\n");
@@ -590,12 +635,23 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-tames") == 0)
 		{
-			strcpy(gTamesFileName, argv[ci]);
+			if (ci >= argc)
+			{
+				printf("error: missed value after -tames option\r\n");
+				return false;
+			}
+			strncpy(gTamesFileName, argv[ci], sizeof(gTamesFileName) - 1);
+			gTamesFileName[sizeof(gTamesFileName) - 1] = 0;
 			ci++;
 		}
 		else
 		if (strcmp(argument, "-max") == 0)
 		{
+			if (ci >= argc)
+			{
+				printf("error: missed value after -max option\r\n");
+				return false;
+			}
 			double val = atof(argv[ci]);
 			ci++;
 			if (val < 0.001)
@@ -684,7 +740,7 @@ int main(int argc, char* argv[])
 	{
 		printf("\r\nMAIN MODE\r\n\r\n");
 		EcPoint PntToSolve, PntOfs;
-		EcInt pk, pk_found;
+		EcInt pk_found;
 
 		PntToSolve = gPubKey;
 		if (!gStart.IsZero())

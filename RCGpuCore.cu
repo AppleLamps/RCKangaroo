@@ -9,6 +9,8 @@
 
 //imp2 table points for KernelA
 __device__ __constant__ u64 jmp2_table[8 * JMP_CNT];
+//precomputed 2^i * G points for KernelGen (i = 0..191)
+__device__ __constant__ u64 g_pow2_table[192 * 8];
 
 
 #define BLOCK_CNT	gridDim.x
@@ -69,7 +71,7 @@ __global__ void KernelA(const TKparams Kparams)
 		
 		//first group
 		LOAD_VAL_256(x, L2x, 0);
-		jmp_ind = x[0] % JMP_CNT;
+		jmp_ind = (u32)x[0] & JMP_MASK;
 		jmp_table = ((L1S2 >> 0) & 1) ? jmp2_table : jmp1_table;
 		Copy_int4_x2(jmp_x, jmp_table + 8 * jmp_ind);
 		SubModP(inverse, x, jmp_x);
@@ -78,12 +80,15 @@ __global__ void KernelA(const TKparams Kparams)
 		for (int group = 1; group < PNT_GROUP_CNT; group++)
 		{
 			LOAD_VAL_256(x, L2x, group);
-			jmp_ind = x[0] % JMP_CNT;
+			jmp_ind = (u32)x[0] & JMP_MASK;
 			jmp_table = ((L1S2 >> group) & 1) ? jmp2_table : jmp1_table;
 			Copy_int4_x2(jmp_x, jmp_table + 8 * jmp_ind);
 			SubModP(tmp, x, jmp_x);
 			MulModP(inverse, inverse, tmp);
-			SAVE_VAL_256(L2s, inverse, group);
+			if (group < PNT_GROUP_CNT - 1)
+			{
+				SAVE_VAL_256(L2s, inverse, group);
+			}
 		}
 
 		InvModP((u32*)inverse);
@@ -93,9 +98,16 @@ __global__ void KernelA(const TKparams Kparams)
             __align__(16) u64 y0[4];
             __align__(16) u64 dxs[4];
 
-			LOAD_VAL_256(x0, L2x, group);
+			if (group == PNT_GROUP_CNT - 1)
+			{
+				Copy_u64_x4(x0, x);
+			}
+			else
+			{
+				LOAD_VAL_256(x0, L2x, group);
+			}
             LOAD_VAL_256(y0, L2y, group);
-			jmp_ind = x0[0] % JMP_CNT;
+			jmp_ind = (u32)x0[0] & JMP_MASK;
 			jmp_table = ((L1S2 >> group) & 1) ? jmp2_table : jmp1_table;
 			Copy_int4_x2(jmp_x, jmp_table + 8 * jmp_ind);
 			Copy_int4_x2(jmp_y, jmp_table + 8 * jmp_ind + 4);
@@ -130,7 +142,7 @@ __global__ void KernelA(const TKparams Kparams)
 
 			if (((L1S2 >> group) & 1) == 0) //normal mode, check L1S2 loop
 			{
-				u32 jmp_next = x[0] % JMP_CNT;
+				u32 jmp_next = (u32)x[0] & JMP_MASK;
 				jmp_next |= ((u32)y[0] & 1) ? 0 : INV_FLAG; //inverted
 				L1S2 |= (jmp_ind == jmp_next) ? (1u << group) : 0; //loop L1S2 detected
 			}
@@ -143,7 +155,8 @@ __global__ void KernelA(const TKparams Kparams)
 			if ( (((u32*)x)[7] & Kparams.dp_mask) == 0)
 			{
 				u32 kang_ind = (THREAD_X + BLOCK_X * BLOCK_SIZE) + group * (Kparams.BlockCnt * BLOCK_SIZE);
-				u32 ind = atomicAdd(Kparams.DPTable + kang_ind, 1);
+				u32 ind = Kparams.DPTable[kang_ind];
+				Kparams.DPTable[kang_ind] = ind + 1;
 				ind = min(ind, DPTABLE_MAX_CNT - 1);
 				int4* dst = (int4*)(Kparams.DPTable + Kparams.KangCnt + (kang_ind * DPTABLE_MAX_CNT + ind) * 4);
 				dst[0] = ((int4*)x)[0];
@@ -265,24 +278,11 @@ __global__ void KernelB(const TKparams Kparams)
 {
 	u64* jmp_d = LDS; //48KB, 192bit(24bytes) dists (pos and neg, table1 and table2)
 
-	int i = THREAD_X;
-	while (i < JMP_CNT)
-	{
-		//copy 48KB
-		jmp_d[12 * i + 0] = Kparams.JmpDists12[12 * i + 0];
-		jmp_d[12 * i + 1] = Kparams.JmpDists12[12 * i + 1];
-		jmp_d[12 * i + 2] = Kparams.JmpDists12[12 * i + 2];
-		jmp_d[12 * i + 3] = Kparams.JmpDists12[12 * i + 3];
-		jmp_d[12 * i + 4] = Kparams.JmpDists12[12 * i + 4];
-		jmp_d[12 * i + 5] = Kparams.JmpDists12[12 * i + 5];
-		jmp_d[12 * i + 6] = Kparams.JmpDists12[12 * i + 6];
-		jmp_d[12 * i + 7] = Kparams.JmpDists12[12 * i + 7];
-		jmp_d[12 * i + 8] = Kparams.JmpDists12[12 * i + 8];
-		jmp_d[12 * i + 9] = Kparams.JmpDists12[12 * i + 9];
-		jmp_d[12 * i + 10] = Kparams.JmpDists12[12 * i + 10];
-		jmp_d[12 * i + 11] = Kparams.JmpDists12[12 * i + 11];
-		i += BLOCK_SIZE;
-	}
+	//coalesced 128-bit copy of 48KB into LDS
+	int4* dst_lds = (int4*)jmp_d;
+	const int4* src_gmem = (const int4*)Kparams.JmpDists12;
+	for (int idx = THREAD_X; idx < JMP_CNT * 6; idx += BLOCK_SIZE)
+		dst_lds[idx] = src_gmem[idx];
 
 	u32* jlist0 = (u32*)(Kparams.JumpsList + (u64)BLOCK_X * (STEP_CNT + MD_LEN) * PNT_GROUP_CNT * BLOCK_SIZE / 4);
 
@@ -313,13 +313,11 @@ __global__ void KernelB(const TKparams Kparams)
 		u32 kang_ind = (BLOCK_X * BLOCK_SIZE + thr_ind) + gr_ind * (Kparams.BlockCnt * BLOCK_SIZE);
 		u32 kang_ind2 = kang_ind + 1;
 
-		__align__(8) u64 dA[3], dB[3];
+		__align__(16) u64 dA[4], dB[4];
 
-		dA[0] = Kparams.dists[kang_ind * 4 + 0];
-		dA[1] = Kparams.dists[kang_ind * 4 + 1];
+		((int4*)dA)[0] = *(const int4*)&Kparams.dists[kang_ind * 4];
 		dA[2] = Kparams.dists[kang_ind * 4 + 2];
-		dB[0] = Kparams.dists[kang_ind2 * 4 + 0];
-		dB[1] = Kparams.dists[kang_ind2 * 4 + 1];
+		((int4*)dB)[0] = *(const int4*)&Kparams.dists[kang_ind2 * 4];
 		dB[2] = Kparams.dists[kang_ind2 * 4 + 2];
 
 		bool LoopedA = false;
@@ -339,11 +337,9 @@ __global__ void KernelB(const TKparams Kparams)
 			DO_ITER(9);
 		}
 
-		Kparams.dists[kang_ind * 4 + 0] = dA[0];
-		Kparams.dists[kang_ind * 4 + 1] = dA[1];
+		*(int4*)&Kparams.dists[kang_ind * 4] = ((int4*)dA)[0];
 		Kparams.dists[kang_ind * 4 + 2] = dA[2];
-		Kparams.dists[kang_ind2 * 4 + 0] = dB[0];
-		Kparams.dists[kang_ind2 * 4 + 1] = dB[1];
+		*(int4*)&Kparams.dists[kang_ind2 * 4] = ((int4*)dB)[0];
 		Kparams.dists[kang_ind2 * 4 + 2] = dB[2];
 
 		//store so cur_ind is 0 at next loading
@@ -362,30 +358,28 @@ __global__ void KernelB(const TKparams Kparams)
 extern "C" __launch_bounds__(BLOCK_SIZE, 1)
 __global__ void KernelC(const TKparams Kparams)
 {
-	u64 PartStride = PNT_GROUP_CNT * (Kparams.BlockCnt * 256 * 32);
+	u32 loop_cnt = Kparams.LoopedKangs[0];
+	//skip 48KB LDS load and sync entirely on blocks with no work
+	if ((u32)BLOCK_X * BLOCK_SIZE >= loop_cnt)
+		return;
+
+	u64 PartStride = (u64)PNT_GROUP_CNT * (u64)Kparams.BlockCnt * 256ull * 32ull;
 	u64* jmp3_table = LDS; //48KB
 
-	int i = THREAD_X;
-	while (i < JMP_CNT)
-	{
-		*(int4*)&jmp3_table[12 * i + 0] = *(int4*)&Kparams.Jumps3[12 * i + 0];
-		*(int4*)&jmp3_table[12 * i + 2] = *(int4*)&Kparams.Jumps3[12 * i + 2];
-		*(int4*)&jmp3_table[12 * i + 4] = *(int4*)&Kparams.Jumps3[12 * i + 4];
-		*(int4*)&jmp3_table[12 * i + 6] = *(int4*)&Kparams.Jumps3[12 * i + 6];
-		*(int4*)&jmp3_table[12 * i + 8] = *(int4*)&Kparams.Jumps3[12 * i + 8];
-		*(int4*)&jmp3_table[12 * i + 10] = *(int4*)&Kparams.Jumps3[12 * i + 10];
-		i += BLOCK_SIZE;
-	}
+	//coalesced 128-bit load of Jumps3 into shared memory
+	int4* dst_lds = (int4*)jmp3_table;
+	const int4* src_gmem = (const int4*)Kparams.Jumps3;
+	for (int idx = THREAD_X; idx < JMP_CNT * 6; idx += BLOCK_SIZE)
+		dst_lds[idx] = src_gmem[idx];
 
 	__syncthreads();
 
-	while (1)
+	u32 stride = (u32)BLOCK_CNT * BLOCK_SIZE;
+	for (u32 ind = (u32)BLOCK_X * BLOCK_SIZE + THREAD_X; ind < loop_cnt; ind += stride)
 	{
-		u32 ind = atomicAdd(Kparams.LoopedKangs + 1, 1);
-		if (ind >= Kparams.LoopedKangs[0])
-			break;
-		u32 kang_ind = Kparams.LoopedKangs[2 + ind] & 0x0FFFFFFF;
-		u32 last_ind = Kparams.LoopedKangs[2 + ind] >> 28;
+		u32 entry = Kparams.LoopedKangs[2 + ind];
+		u32 kang_ind = entry & 0x0FFFFFFF;
+		u32 last_ind = entry >> 28;
 
 		__align__(16) u64 x0[4], x[4];
 		__align__(16) u64 y0[4], y[4];
@@ -394,21 +388,21 @@ __global__ void KernelC(const TKparams Kparams)
 		__align__(16) u64 inverse[5];
 		u64 tmp[4], tmp2[4];
 
-		u64* x_last0 = Kparams.LastPnts + 4 * kang_ind;
+		u64* x_last0 = Kparams.LastPnts + 4ull * kang_ind;
 		u64* y_last0 = x_last0 + PartStride / 8;
 
-		u64* x_last = x_last0 + last_ind * 2 * PartStride / 8;
-		u64* y_last = y_last0 + last_ind * 2 * PartStride / 8;
+		u64* x_last = x_last0 + (u64)last_ind * 2 * PartStride / 8;
+		u64* y_last = y_last0 + (u64)last_ind * 2 * PartStride / 8;
 		LOAD_VAL_256(x0, x_last, 0);
 		LOAD_VAL_256(y0, y_last, 0);
 
-		u32 jmp_ind = x0[0] % JMP_CNT;
+		u32 jmp_ind = (u32)x0[0] & JMP_MASK;
 		Copy_int4_x2(jmp_x, jmp3_table + 12 * jmp_ind);
 		Copy_int4_x2(jmp_y, jmp3_table + 12 * jmp_ind + 4);
 		SubModP(inverse, x0, jmp_x);
 		InvModP((u32*)inverse);
 
-		u32 inv_flag = y0[0] & 1;
+		u32 inv_flag = (u32)y0[0] & 1;
 		if (inv_flag)
 			NegModP(jmp_y);
 
@@ -422,81 +416,64 @@ __global__ void KernelC(const TKparams Kparams)
 		MulModP(y, y, tmp2);
 		SubModP(y, y, y0);
 
-		//save kang
-		Kparams.L2[4 * kang_ind + 0] = x[0];
-		Kparams.L2[4 * kang_ind + 1] = x[1];
-		Kparams.L2[4 * kang_ind + 2] = x[2];
-		Kparams.L2[4 * kang_ind + 3] = x[3];
-		Kparams.L2[4 * kang_ind + PartStride / 8 + 0] = y[0];
-		Kparams.L2[4 * kang_ind + PartStride / 8 + 1] = y[1];
-		Kparams.L2[4 * kang_ind + PartStride / 8 + 2] = y[2];
-		Kparams.L2[4 * kang_ind + PartStride / 8 + 3] = y[3];
+		//save kang (128-bit vectorized stores)
+		u64* dst_x = Kparams.L2 + 4ull * kang_ind;
+		u64* dst_y = dst_x + PartStride / 8;
+		((int4*)dst_x)[0] = ((int4*)x)[0];
+		((int4*)dst_x)[1] = ((int4*)x)[1];
+		((int4*)dst_y)[0] = ((int4*)y)[0];
+		((int4*)dst_y)[1] = ((int4*)y)[1];
 
 		//add distance
-		u64 d[3];
-		d[0] = Kparams.dists[kang_ind * 4 + 0];
-		d[1] = Kparams.dists[kang_ind * 4 + 1];
-		d[2] = Kparams.dists[kang_ind * 4 + 2];
+		__align__(16) u64 d[4];
+		u64* dst_d = Kparams.dists + 4ull * kang_ind;
+		((int4*)d)[0] = ((int4*)dst_d)[0];
+		d[2] = dst_d[2];
 		if (inv_flag)
 			Sub192from192(d, jmp3_table + 12 * jmp_ind + 8)
 		else
 			Add192to192(d, jmp3_table + 12 * jmp_ind + 8);
-		Kparams.dists[kang_ind * 4 + 0] = d[0];
-		Kparams.dists[kang_ind * 4 + 1] = d[1];
-		Kparams.dists[kang_ind * 4 + 2] = d[2];
+		((int4*)dst_d)[0] = ((int4*)d)[0];
+		dst_d[2] = d[2];
 	}
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#define GX_0	0x59F2815B16F81798ull
-#define GX_1	0x029BFCDB2DCE28D9ull
-#define GX_2	0x55A06295CE870B07ull
-#define GX_3	0x79BE667EF9DCBBACull
-#define GY_0	0x9C47D08FFB10D4B8ull
-#define GY_1	0xFD17B448A6855419ull
-#define GY_2	0x5DA4FBFC0E1108A8ull
-#define GY_3	0x483ADA7726A3C465ull
-
-__device__ __forceinline__ void AddPoints(u64* res_x, u64* res_y, u64* pnt1x, u64* pnt1y, u64* pnt2x, u64* pnt2y)
+__device__ __forceinline__ void AddPointMixed(u64* X1, u64* Y1, u64* Z1, u64* x2, u64* y2)
 {
-	__align__(16) u64 tmp[4], tmp2[4], lambda[4], lambda2[4];
-	__align__(16) u64 inverse[5];
-	SubModP(inverse, pnt2x, pnt1x);
-	InvModP((u32*)inverse);
-	SubModP(tmp, pnt2y, pnt1y);
-	MulModP(lambda, tmp, inverse);
-	MulModP(lambda2, lambda, lambda);
-	SubModP(tmp, lambda2, pnt1x);
-	SubModP(res_x, tmp, pnt2x);
-	SubModP(tmp, pnt2x, res_x);
-	MulModP(tmp2, tmp, lambda);
-	SubModP(res_y, tmp2, pnt2y);
+	__align__(16) u64 Z1Z1[4], U2[4], S2[4], H[4], R[4], H2[4], H3[4], U1H2[4], tmp[4], X3[4];
+	SqrModP(Z1Z1, Z1);
+	MulModP(U2, x2, Z1Z1);
+	MulModP(tmp, Z1, Z1Z1);
+	MulModP(S2, y2, tmp);
+
+	SubModP(H, U2, X1);
+	SubModP(R, S2, Y1);
+
+	SqrModP(H2, H);
+	MulModP(H3, H, H2);
+	MulModP(U1H2, X1, H2);
+
+	SqrModP(tmp, R);
+	SubModP(tmp, tmp, H3);
+	SubModP(tmp, tmp, U1H2);
+	SubModP(X3, tmp, U1H2);
+
+	SubModP(tmp, U1H2, X3);
+	MulModP(tmp, tmp, R);
+	MulModP(S2, Y1, H3);
+	SubModP(Y1, tmp, S2);
+
+	MulModP(Z1, Z1, H);
+	Copy_u64_x4(X1, X3);
 }
 
-__device__ __forceinline__ void DoublePoint(u64* res_x, u64* res_y, u64* pntx, u64* pnty)
-{
-	__align__(16) u64 tmp[4], tmp2[4], lambda[4], lambda2[4];
-	__align__(16) u64 inverse[5];
-	AddModP(inverse, pnty, pnty);
-	InvModP((u32*)inverse);
-	MulModP(tmp2, pntx, pntx);
-	AddModP(tmp, tmp2, tmp2);
-	AddModP(tmp, tmp, tmp2);
-	MulModP(lambda, tmp, inverse);
-	MulModP(lambda2, lambda, lambda);
-	SubModP(tmp, lambda2, pntx);
-	SubModP(res_x, tmp, pntx);
-	SubModP(tmp, pntx, res_x);
-	MulModP(tmp2, tmp, lambda);
-	SubModP(res_y, tmp2, pnty);
-}
-
-//this kernel calculates start points of kangs
+//this kernel calculates start points of kangs using precomputed 2^i*G and Jacobian coordinates (1 InvModP per kang)
 extern "C" __launch_bounds__(BLOCK_SIZE, 1)
 __global__ void KernelGen(const TKparams Kparams)
 {
-	u32 PartStride = PNT_GROUP_CNT * (Kparams.BlockCnt * 256 * 32);
+	u64 PartStride = (u64)PNT_GROUP_CNT * (u64)Kparams.BlockCnt * 256ull * 32ull;
 	u64* L2x = Kparams.L2 + 4 * (THREAD_X + BLOCK_SIZE * BLOCK_X);
 	u64* L2y = L2x + PartStride / 8;
 	u64* L2d = L2y + PartStride / 8;
@@ -504,83 +481,86 @@ __global__ void KernelGen(const TKparams Kparams)
 	for (u32 group = 0; group < PNT_GROUP_CNT; group++)
 	{
 		__align__(16) u64 x0[4], y0[4], d[4];
-		__align__(16) u64 x[4], y[4];
+		__align__(16) u64 X[4], Y[4], Z[5];
 		__align__(16) u64 tx[4], ty[4];
-		__align__(16) u64 t2x[4], t2y[4];
-		
+		__align__(16) u64 zinv2[4], zinv3[4];
+
 		u32 kang_ind = THREAD_X + BLOCK_X * BLOCK_SIZE + group * (BLOCK_SIZE * Kparams.BlockCnt);
 
 		LOAD_VAL_256(x0, L2x, group)
 		LOAD_VAL_256(y0, L2y, group)
 		LOAD_VAL_256(d, L2d, group)
-		
-		tx[0] = GX_0; tx[1] = GX_1; tx[2] = GX_2; tx[3] = GX_3;
-		ty[0] = GY_0; ty[1] = GY_1; ty[2] = GY_2; ty[3] = GY_3;
 
 		bool first = true;
+		bool isZOne = true;
 		int n = 2;
-		while ((n >= 0) && !d[n]) 
+		while ((n >= 0) && !d[n])
 			n--;
 		if (n < 0)
 			continue; //error
-		int index = __clzll(d[n]);
-		for (int i = 0; i <= 64 * n + (63 - index); i++)
+		int max_bit = 64 * n + (63 - __clzll(d[n]));
+		for (int i = 0; i <= max_bit; i++)
 		{
-			u8 v = (d[i / 64] >> (i % 64)) & 1;
-			if (v)
+			if ((d[i >> 6] >> (i & 63)) & 1ull)
 			{
+				Copy_int4_x2(tx, g_pow2_table + 8 * i);
+				Copy_int4_x2(ty, g_pow2_table + 8 * i + 4);
 				if (first)
 				{
 					first = false;
-					Copy_u64_x4(x, tx);
-					Copy_u64_x4(y, ty);
+					Copy_u64_x4(X, tx);
+					Copy_u64_x4(Y, ty);
+					Z[0] = 1; Z[1] = 0; Z[2] = 0; Z[3] = 0;
 				}
 				else
 				{
-					AddPoints(t2x, t2y, x, y, tx, ty);
-					Copy_u64_x4(x, t2x);
-					Copy_u64_x4(y, t2y);
+					isZOne = false;
+					AddPointMixed(X, Y, Z, tx, ty);
 				}
 			}
-			DoublePoint(t2x, t2y, tx, ty);
-			Copy_u64_x4(tx, t2x);
-			Copy_u64_x4(ty, t2y);
 		}
 
-		if (!Kparams.IsGenMode)
-			if (kang_ind >= Kparams.KangCnt / 3)
-			{
-				AddPoints(t2x, t2y, x, y, x0, y0);
-				Copy_u64_x4(x, t2x);
-				Copy_u64_x4(y, t2y);
-			}
+		if (!Kparams.IsGenMode && (kang_ind >= Kparams.KangCnt / 3))
+		{
+			isZOne = false;
+			AddPointMixed(X, Y, Z, x0, y0);
+		}
 
-		SAVE_VAL_256(L2x, x, group)
-		SAVE_VAL_256(L2y, y, group)
+		if (!isZOne)
+		{
+			InvModP((u32*)Z);
+			SqrModP(zinv2, Z);
+			MulModP(zinv3, zinv2, Z);
+			MulModP(X, X, zinv2);
+			MulModP(Y, Y, zinv3);
+		}
+
+		SAVE_VAL_256(L2x, X, group)
+		SAVE_VAL_256(L2y, Y, group)
 	}
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-void CallGpuKernelA(TKparams Kparams)
+void CallGpuKernelA(TKparams Kparams, cudaStream_t stream)
 {
-	KernelA << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelA_LDS_Size >> > (Kparams);
+	KernelA << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelA_LDS_Size, stream >> > (Kparams);
 }
-void CallGpuKernelB(TKparams Kparams)
+void CallGpuKernelB(TKparams Kparams, cudaStream_t stream)
 {
-	KernelB << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelB_LDS_Size >> > (Kparams);
+	KernelB << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelB_LDS_Size, stream >> > (Kparams);
 }
-void CallGpuKernelC(TKparams Kparams)
+void CallGpuKernelC(TKparams Kparams, cudaStream_t stream)
 {
-	KernelC << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelC_LDS_Size >> > (Kparams);
-}
-
-void CallGpuKernelGen(TKparams Kparams)
-{
-	KernelGen << < Kparams.BlockCnt, Kparams.BlockSize, 0 >> > (Kparams);
+	KernelC << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelC_LDS_Size, stream >> > (Kparams);
 }
 
-cudaError_t cuSetGpuParams(TKparams Kparams, u64* _jmp2_table)
+void CallGpuKernelGen(TKparams Kparams, cudaStream_t stream)
+{
+	KernelGen << < Kparams.BlockCnt, Kparams.BlockSize, 0, stream >> > (Kparams);
+}
+
+cudaError_t cuSetGpuParams(TKparams Kparams, u64* _jmp2_table, const u64* _g_pow2_table)
 {
 	cudaError_t err = cudaFuncSetAttribute(KernelA, cudaFuncAttributeMaxDynamicSharedMemorySize, Kparams.KernelA_LDS_Size);
 	if (err != cudaSuccess)
@@ -592,6 +572,9 @@ cudaError_t cuSetGpuParams(TKparams Kparams, u64* _jmp2_table)
 	if (err != cudaSuccess)
 		return err;
 	err = cudaMemcpyToSymbol(jmp2_table, _jmp2_table, JMP_CNT * 64);
+	if (err != cudaSuccess)
+		return err;
+	err = cudaMemcpyToSymbol(g_pow2_table, _g_pow2_table, 192 * 64);
 	if (err != cudaSuccess)
 		return err;
 	return cudaSuccess;

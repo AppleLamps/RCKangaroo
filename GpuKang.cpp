@@ -5,26 +5,65 @@
 
 
 #include <iostream>
+#include <stdlib.h>
 #include "cuda_runtime.h"
 #include "cuda.h"
 
 #include "GpuKang.h"
 
-cudaError_t cuSetGpuParams(TKparams Kparams, u64* _jmp2_table);
-void CallGpuKernelGen(TKparams Kparams);
-void CallGpuKernelA(TKparams Kparams);
-void CallGpuKernelB(TKparams Kparams);
-void CallGpuKernelC(TKparams Kparams);
+cudaError_t cuSetGpuParams(TKparams Kparams, u64* _jmp2_table, const u64* _g_pow2_table);
+void CallGpuKernelGen(TKparams Kparams, cudaStream_t stream = 0);
+void CallGpuKernelA(TKparams Kparams, cudaStream_t stream = 0);
+void CallGpuKernelB(TKparams Kparams, cudaStream_t stream = 0);
+void CallGpuKernelC(TKparams Kparams, cudaStream_t stream = 0);
 
 void AddPointsToList(u32* data, int cnt, u32 KangCnt, u64 ops_cnt, int JumperInd);
 extern bool gGenMode; //tames generation mode
 
+RCGpuKang::RCGpuKang()
+{
+	StopFlag = false;
+	Range = 0;
+	DP = 0;
+	hasRestarts.store(false, std::memory_order_relaxed);
+	DPs_out_dev[0] = DPs_out_dev[1] = NULL;
+	DPs_out_host[0] = DPs_out_host[1] = NULL;
+	DPs_cnt_host[0] = DPs_cnt_host[1] = NULL;
+	DPs_pinned = false;
+	memset(&Kparams, 0, sizeof(Kparams));
+	stream_compute = NULL;
+	stream_xfer = NULL;
+	ev_kernelB[0] = ev_kernelB[1] = NULL;
+	ev_cnt[0] = ev_cnt[1] = NULL;
+	RndPnts = NULL;
+	EcJumps1 = EcJumps2 = EcJumps3 = NULL;
+	cur_stats_ind = 0;
+	memset(SpeedStats, 0, sizeof(SpeedStats));
+	Inv_DataSize = 0;
+	fnKernelA = NULL;
+	fnKernelB = NULL;
+	persistingL2CacheMaxSize = 0;
+	accessPolicyMaxWindowSize = 0;
+	CudaIndex = 0;
+	mpCnt = 0;
+	KangCnt = 0;
+	JumperInd = 0;
+	Failed = false;
+	Is5xxx = false;
+	sm_inv_cnt = 0;
+	memset(dbg, 0, sizeof(dbg));
+}
+
+RCGpuKang::~RCGpuKang()
+{
+}
+
 int RCGpuKang::CalcKangCnt()
 {
-	Kparams.BlockCnt = mpCnt;
+	Kparams.BlockCnt = mpCnt - sm_inv_cnt;
 	Kparams.BlockSize = BLOCK_SIZE;
 	Kparams.GroupCnt = PNT_GROUP_CNT;
-	return Kparams.BlockSize* Kparams.GroupCnt* Kparams.BlockCnt;
+	return Kparams.BlockSize * Kparams.GroupCnt * Kparams.BlockCnt;
 }
 
 //executes in main thread
@@ -38,6 +77,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	EcJumps3 = _EcJumps3;
 	StopFlag = false;
 	Failed = false;
+	hasRestarts.store(false, std::memory_order_relaxed);
 	u64 total_mem = 0;
 	memset(dbg, 0, sizeof(dbg));
 	memset(SpeedStats, 0, sizeof(SpeedStats));
@@ -46,17 +86,6 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	cudaError_t err;
 	err = cudaSetDevice(CudaIndex);
 	if (err != cudaSuccess)
-		return false;
-
-	char path[500];
-	path[0] = 0;
-//	GetExeDir(path, 500);
-//	strcat(path, "/");
-	if (Is5xxx)
-		strcat(path, "kernel_sm120.cubin");
-	else
-		strcat(path, "kernel_sm89.cubin");
-	if (!cc.LoadCubin(path))
 		return false;
 
 	Kparams.BlockCnt = mpCnt - sm_inv_cnt;
@@ -73,6 +102,46 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	Kparams.iter_cnt = STEP_CNT;
 	Kparams.StopThr = (int)(0.5 * (Kparams.BlockCnt * 8)); //at the end, work will be stopped when number of finished producers is higher than this value. Must be <(WarpCnt-32)
 
+	if (sm_inv_cnt)
+	{
+		char path[500];
+		path[0] = 0;
+	//	GetExeDir(path, 500);
+	//	strcat(path, "/");
+		if (Is5xxx)
+			strcat(path, "kernel_sm120.cubin");
+		else
+			strcat(path, "kernel_sm89.cubin");
+		if (!cc.LoadCubin(path))
+			return false;
+		if (!cc.PrepareKernel("KernelA", Kparams.KernelA_LDS_Size, &fnKernelA))
+			return false;
+		if (!cc.PrepareKernel("KernelB", Kparams.KernelB_LDS_Size, &fnKernelB))
+			return false;
+	}
+
+	err = cudaStreamCreateWithFlags(&stream_compute, cudaStreamNonBlocking);
+	if (err != cudaSuccess)
+	{
+		printf("GPU %d, cudaStreamCreate(compute) failed: %s\n", CudaIndex, cudaGetErrorString(err));
+		return false;
+	}
+	err = cudaStreamCreateWithFlags(&stream_xfer, cudaStreamNonBlocking);
+	if (err != cudaSuccess)
+	{
+		printf("GPU %d, cudaStreamCreate(xfer) failed: %s\n", CudaIndex, cudaGetErrorString(err));
+		return false;
+	}
+	for (int s = 0; s < 2; s++)
+	{
+		if (cudaEventCreateWithFlags(&ev_kernelB[s], cudaEventDisableTiming) != cudaSuccess ||
+			cudaEventCreateWithFlags(&ev_cnt[s], cudaEventDisableTiming) != cudaSuccess)
+		{
+			printf("GPU %d, cudaEventCreate failed\n", CudaIndex);
+			return false;
+		}
+	}
+
 //allocate gpu mem
 	u64 size;
 	//L2	
@@ -84,7 +153,8 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	Inv_DataSize += (32 * 4) * 256 * 8; //plus mailboxes IN (recv), 256 - max number of SM, every SM has 8 warps, so 2K producers
 	Inv_DataSize += 4 * 256 * 8; //plus ReadyFlag for mailboxes
 
-	int L2size = Kparams.KangCnt * (3 * 32) + Inv_DataSize;
+	u64 PartStride = (u64)PNT_GROUP_CNT * (u64)Kparams.BlockCnt * 256ull * 32ull;
+	u64 L2size = (u64)Kparams.KangCnt * (3 * 32) + (u64)Inv_DataSize;
 	total_mem += L2size;
 	err = cudaMalloc((void**)&Kparams.L2, L2size);
 	if (err != cudaSuccess)
@@ -92,32 +162,71 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 		printf("GPU %d, Allocate L2 memory failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
-	size = L2size;
-	if (size > persistingL2CacheMaxSize)
-		size = persistingL2CacheMaxSize;
-	err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, size); // set max allowed size for L2
-	//persisting for L2
 
-	cudaStreamAttrValue stream_attribute;                                                   
-	stream_attribute.accessPolicyWindow.base_ptr = Kparams.L2;
-	stream_attribute.accessPolicyWindow.num_bytes = size;										
-	stream_attribute.accessPolicyWindow.hitRatio = 1.0;                                     
-	stream_attribute.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;             
-	stream_attribute.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;  	
-	err = cudaStreamSetAttribute(NULL, cudaStreamAttributeAccessPolicyWindow, &stream_attribute);
-	if (err != cudaSuccess)
+	if (persistingL2CacheMaxSize > 0)
 	{
-		printf("GPU %d, cudaStreamSetAttribute failed: %s\n", CudaIndex, cudaGetErrorString(err));
-		return false;
+		// In turbo mode, first half-group of X lives in SaveRegs registers for the entire main loop,
+		// so shift the persisting L2 window past it (and toward the tail if hot_size > persist_size
+		// so the 650 KB Inv_Data mailboxes/queues at the end of L2 remain pinned).
+		u64 hot_offset = sm_inv_cnt ? (PartStride / 2) : 0;
+		u64 hot_size = L2size - hot_offset;
+		u64 persist_size = (hot_size < (u64)persistingL2CacheMaxSize) ? hot_size : (u64)persistingL2CacheMaxSize;
+		if (accessPolicyMaxWindowSize > 0 && persist_size > (u64)accessPolicyMaxWindowSize)
+			persist_size = (u64)accessPolicyMaxWindowSize;
+		if (sm_inv_cnt && hot_size > persist_size)
+			hot_offset = L2size - persist_size;
+		cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_size);
+
+		cudaStreamAttrValue stream_attribute;
+		memset(&stream_attribute, 0, sizeof(stream_attribute));
+		stream_attribute.accessPolicyWindow.base_ptr = ((u8*)Kparams.L2) + hot_offset;
+		stream_attribute.accessPolicyWindow.num_bytes = persist_size;
+		stream_attribute.accessPolicyWindow.hitRatio = 1.0f;
+		stream_attribute.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+		stream_attribute.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+		err = cudaStreamSetAttribute(stream_compute, cudaStreamAttributeAccessPolicyWindow, &stream_attribute);
+		if (err != cudaSuccess)
+		{
+			printf("GPU %d, cudaStreamSetAttribute failed: %s\n", CudaIndex, cudaGetErrorString(err));
+			return false;
+		}
 	}
-	
-	size = MAX_DP_CNT * GPU_DP_SIZE + 16;
-	total_mem += size;
-	err = cudaMalloc((void**)&Kparams.DPs_out, size);
-	if (err != cudaSuccess)
+
+	size = (u64)MAX_DP_CNT * GPU_DP_SIZE + 16;
+	for (int s = 0; s < 2; s++)
 	{
-		printf("GPU %d Allocate GpuOut memory failed: %s\n", CudaIndex, cudaGetErrorString(err));
-		return false;
+		total_mem += size;
+		err = cudaMalloc((void**)&DPs_out_dev[s], size);
+		if (err != cudaSuccess)
+		{
+			printf("GPU %d Allocate GpuOut[%d] memory failed: %s\n", CudaIndex, s, cudaGetErrorString(err));
+			return false;
+		}
+	}
+	Kparams.DPs_out = DPs_out_dev[0];
+
+	DPs_pinned = true;
+	for (int s = 0; s < 2; s++)
+	{
+		if (cudaHostAlloc((void**)&DPs_out_host[s], (size_t)MAX_DP_CNT * GPU_DP_SIZE, cudaHostAllocDefault) != cudaSuccess ||
+			cudaHostAlloc((void**)&DPs_cnt_host[s], sizeof(u32), cudaHostAllocDefault) != cudaSuccess)
+		{
+			DPs_pinned = false;
+			break;
+		}
+	}
+	if (!DPs_pinned)
+	{
+		for (int s = 0; s < 2; s++)
+		{
+			if (DPs_out_host[s]) { cudaFreeHost(DPs_out_host[s]); DPs_out_host[s] = NULL; }
+			if (DPs_cnt_host[s]) { cudaFreeHost(DPs_cnt_host[s]); DPs_cnt_host[s] = NULL; }
+		}
+		for (int s = 0; s < 2; s++)
+		{
+			DPs_out_host[s] = (u32*)malloc((size_t)MAX_DP_CNT * GPU_DP_SIZE);
+			DPs_cnt_host[s] = (u32*)malloc(sizeof(u32));
+		}
 	}
 
 	total_mem += JMP_CNT * 96;
@@ -132,7 +241,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMalloc((void**)&Kparams.Jumps2, JMP_CNT * 96);
 	if (err != cudaSuccess)
 	{
-		printf("GPU %d Allocate Jumps1 memory failed: %s\n", CudaIndex, cudaGetErrorString(err));
+		printf("GPU %d Allocate Jumps2 memory failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
 
@@ -162,7 +271,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 		return false;
 	}
 
-	size = mpCnt * Kparams.BlockSize * sizeof(u64);
+	size = (u64)mpCnt * Kparams.BlockSize * sizeof(u64);
 	total_mem += size;
 	err = cudaMalloc((void**)&Kparams.L1S2, size);
 	if (err != cudaSuccess)
@@ -185,7 +294,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMalloc((void**)&Kparams.LoopTable, size);
 	if (err != cudaSuccess)
 	{
-		printf("GPU %d Allocate LastPnts memory failed: %s\n", CudaIndex, cudaGetErrorString(err));
+		printf("GPU %d Allocate LoopTable memory failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
 
@@ -197,7 +306,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 		return false;
 	}
 
-	size = sizeof(u32) * KangCnt + 8;
+	size = sizeof(u32) * (u64)KangCnt + 8;
 	total_mem += size;
 	err = cudaMalloc((void**)&Kparams.LoopedKangs, size);
 	if (err != cudaSuccess)
@@ -206,7 +315,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 		return false;
 	}
 
-	size = 32 * KangCnt;
+	size = 32ull * KangCnt;
 	total_mem += size;
 	err = cudaMalloc((void**)&Kparams.dists, size);
 	if (err != cudaSuccess)
@@ -215,7 +324,6 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 		return false;
 	}
 
-	DPs_out = (u32*)malloc(MAX_DP_CNT * GPU_DP_SIZE);
 	/////////////////
 	size = JMP_CNT * 32 * 2 * 3;
 	total_mem += size;
@@ -255,12 +363,11 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMemcpy(Kparams.Jumps12, pJumps12, JMP_CNT * 32 * 2 * 3, cudaMemcpyHostToDevice);
 	if (err != cudaSuccess)
 	{
-		printf("GPU %d, cudaMemcpy Jumps1 failed: %s\n", CudaIndex, cudaGetErrorString(err));
+		free(pJumps12);
+		printf("GPU %d, cudaMemcpy Jumps12 failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
-	/////////////////
 	free(pJumps12);
-
 
 	total_mem += JMP_CNT * 96;
 	err = cudaMalloc((void**)&Kparams.JmpDists12, JMP_CNT * 96);
@@ -291,6 +398,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMemcpy(Kparams.JmpDists12, jd12, JMP_CNT * 96, cudaMemcpyHostToDevice);
 	if (err != cudaSuccess)
 	{
+		free(jd12);
 		printf("GPU %d, cudaMemcpy JmpDists12 failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
@@ -306,6 +414,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMemcpy(Kparams.Jumps1, buf, JMP_CNT * 96, cudaMemcpyHostToDevice);
 	if (err != cudaSuccess)
 	{
+		free(buf);
 		printf("GPU %d, cudaMemcpy Jumps1 failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
@@ -324,12 +433,17 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMemcpy(Kparams.Jumps2, buf, JMP_CNT * 96, cudaMemcpyHostToDevice);
 	if (err != cudaSuccess)
 	{
+		free(buf);
+		free(jmp2_table);
 		printf("GPU %d, cudaMemcpy Jumps2 failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
 	free(buf);
 
-	err = cuSetGpuParams(Kparams, jmp2_table);
+	u64 g_pow2_table[192 * 8];
+	GetGPow2Table(g_pow2_table, 192);
+
+	err = cuSetGpuParams(Kparams, jmp2_table, g_pow2_table);
 	if (err != cudaSuccess)
 	{
 		free(jmp2_table);
@@ -348,6 +462,7 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 	err = cudaMemcpy(Kparams.Jumps3, buf, JMP_CNT * 96, cudaMemcpyHostToDevice);
 	if (err != cudaSuccess)
 	{
+		free(buf);
 		printf("GPU %d, cudaMemcpy Jumps3 failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
@@ -359,8 +474,26 @@ bool RCGpuKang::Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJump
 
 void RCGpuKang::Release()
 {
-	free(RndPnts);
-	free(DPs_out);
+	if (RndPnts) { free(RndPnts); RndPnts = NULL; }
+	for (int s = 0; s < 2; s++)
+	{
+		if (DPs_pinned)
+		{
+			if (DPs_out_host[s]) { cudaFreeHost(DPs_out_host[s]); DPs_out_host[s] = NULL; }
+			if (DPs_cnt_host[s]) { cudaFreeHost(DPs_cnt_host[s]); DPs_cnt_host[s] = NULL; }
+		}
+		else
+		{
+			if (DPs_out_host[s]) { free(DPs_out_host[s]); DPs_out_host[s] = NULL; }
+			if (DPs_cnt_host[s]) { free(DPs_cnt_host[s]); DPs_cnt_host[s] = NULL; }
+		}
+		if (DPs_out_dev[s]) { cudaFree(DPs_out_dev[s]); DPs_out_dev[s] = NULL; }
+		if (ev_kernelB[s]) { cudaEventDestroy(ev_kernelB[s]); ev_kernelB[s] = NULL; }
+		if (ev_cnt[s]) { cudaEventDestroy(ev_cnt[s]); ev_cnt[s] = NULL; }
+	}
+	Kparams.DPs_out = NULL;
+	if (stream_compute) { cudaStreamDestroy(stream_compute); stream_compute = NULL; }
+	if (stream_xfer) { cudaStreamDestroy(stream_xfer); stream_xfer = NULL; }
 	cudaFree(Kparams.LoopedKangs);
 	cudaFree(Kparams.dbg_buf);
 	cudaFree(Kparams.LoopTable);
@@ -371,11 +504,13 @@ void RCGpuKang::Release()
 	cudaFree(Kparams.Jumps3);
 	cudaFree(Kparams.Jumps2);
 	cudaFree(Kparams.Jumps1);
-	cudaFree(Kparams.DPs_out);
 	cudaFree(Kparams.L2);
 	cudaFree(Kparams.dists);
 	cudaFree(Kparams.Jumps12);
 	cudaFree(Kparams.JmpDists12);
+	cc.Unload();
+	fnKernelA = NULL;
+	fnKernelB = NULL;
 }
 
 void RCGpuKang::Stop()
@@ -388,6 +523,7 @@ void RCGpuKang::DoRestartKangs()
 	cr.Enter();
 	if (lsToRestart.empty())
 	{
+		hasRestarts.store(false, std::memory_order_relaxed);
 		cr.Leave();
 		return;
 	}
@@ -400,7 +536,6 @@ void RCGpuKang::DoRestartKangs()
 		WildRange.Add(x32);
 
 	cudaError_t err;
-	u64 t0 = GetTickCount64();
 	for (int i = 0; i < (int)lsToRestart.size(); i++)
 	{
 		int KangInd = lsToRestart[i];
@@ -449,8 +584,8 @@ void RCGpuKang::DoRestartKangs()
 	}
 
 	lsToRestart.clear();
+	hasRestarts.store(false, std::memory_order_relaxed);
 	cr.Leave();
-//	printf("DoRestart %d ms\r\n", GetTickCount64() - t0);
 }
 
 void RCGpuKang::GenerateRndDistances()
@@ -462,17 +597,23 @@ void RCGpuKang::GenerateRndDistances()
 	for (int i = 0; i < 32 + 2; i++) // +2 to smooth edges, PntToSolve must be RealPntToSolve+x32
 		WildRange.Add(x32);
 
+	// Lock-free per-GPU PRNG seeded once from global rng (eliminates ~1M mutex lock/unlocks per GPU)
+	u64 seed = GetRndU64() ^ ((u64)(CudaIndex + 1) * 0x9E3779B97F4A7C15ull);
+	std::mt19937_64 local_rng(seed);
+	int tame_end = KangCnt / 3;
+
 	for (int i = 0; i < KangCnt; i++)
 	{
 		EcInt d;
-		if (i < KangCnt / 3)
-			d.RndMax(x32); //TAME kangs
+		if (i < tame_end)
+			d.RndMax(x32, local_rng); //TAME kangs
 		else
 		{
-			d.RndMax(WildRange);
+			d.RndMax(WildRange, local_rng);
 			d.data[0] &= 0xFFFFFFFFFFFFFFFE; //must be even
 		}
 		memcpy(RndPnts[i].priv, d.data, 24);
+		RndPnts[i].priv[3] = 0;
 	}
 }
 
@@ -495,87 +636,63 @@ bool RCGpuKang::Start()
 	PntWild = PntToSolve; //to smooth edges PntToSolve = RealPnt+x32 (added in caller)
 	PntWild.y.NegModP(); //negate
 
-	RndPnts = (TPointPriv*)malloc(KangCnt * 96);
+	RndPnts = (TPointPriv*)malloc((size_t)KangCnt * 96);
 	GenerateRndDistances();
-/* 
-	//we can calc start points on CPU
-	for (int i = 0; i < KangCnt; i++)
-	{
-		EcInt d;
-		memcpy(d.data, RndPnts[i].priv, 24);
-		d.data[3] = 0;
-		d.data[4] = 0;
-		EcPoint p = ec.MultiplyG(d);
-		memcpy(RndPnts[i].x, p.x.data, 32);
-		memcpy(RndPnts[i].y, p.y.data, 32);
-	}
-	for (int i = KangCnt / 3; i < KangCnt; i++)
-	{
-		EcPoint p;
-		p.LoadFromBuffer64((u8*)RndPnts[i].x);
-		p = ec.AddPoints(p, PntWild);
-		p.SaveToBuffer64((u8*)RndPnts[i].x);
-	}
-	//copy to gpu
-	err = cudaMemcpy(Kparams.Kangs, RndPnts, KangCnt * 96, cudaMemcpyHostToDevice);
-	if (err != cudaSuccess)
-	{
-		printf("GPU %d, cudaMemcpy failed: %s\n", CudaIndex, cudaGetErrorString(err));
-		return false;
-	}
-/**/
-	//but it's faster to calc them on GPU
+
+	//calc start points on GPU
 	u8 buf_PntWild[64];
 	PntWild.SaveToBuffer64(buf_PntWild);
-	for (int i = 0; i < KangCnt; i++)
-	{
-		if (i < KangCnt / 3)
-			memset(RndPnts[i].x, 0, 64);
-		else
-			memcpy(RndPnts[i].x, buf_PntWild, 64);
-	}
+	int tame_end = KangCnt / 3;
 
-	u8* gpu_pnts = (u8*)malloc(96 * KangCnt);
-	for (int i = 0; i < KangCnt; i++)
-	{
-		memcpy(gpu_pnts + 32 * i, RndPnts[i].x, 32);
-		memcpy(gpu_pnts + 32 * i + 32 * KangCnt, RndPnts[i].y, 32);
-		memcpy(gpu_pnts + 32 * i + 64 * KangCnt, RndPnts[i].priv, 32);
-	}
+	u8* gpu_pnts = (u8*)malloc(96ull * KangCnt);
+	u8* gx = gpu_pnts;
+	u8* gy = gpu_pnts + 32ull * KangCnt;
+	u8* gd = gpu_pnts + 64ull * KangCnt;
 
-	//copy to gpu
-	err = cudaMemcpy(Kparams.L2, gpu_pnts, KangCnt * 96, cudaMemcpyHostToDevice);
+	memset(gx, 0, 32ull * tame_end);
+	memset(gy, 0, 32ull * tame_end);
+	for (int i = tame_end; i < KangCnt; i++)
+	{
+		memcpy(gx + 32ull * i, buf_PntWild, 32);
+		memcpy(gy + 32ull * i, buf_PntWild + 32, 32);
+	}
+	for (int i = 0; i < KangCnt; i++)
+		memcpy(gd + 32ull * i, RndPnts[i].priv, 32);
+
+	//copy to gpu once, then D2D copy dists instead of a second PCIe H2D transfer
+	err = cudaMemcpy(Kparams.L2, gpu_pnts, 96ull * KangCnt, cudaMemcpyHostToDevice);
+	free(gpu_pnts);
 	if (err != cudaSuccess)
 	{
-		free(gpu_pnts);
 		printf("GPU %d, cudaMemcpy gpu_pnts failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
-	}	
-	CallGpuKernelGen(Kparams);
-	err = cudaMemcpy(Kparams.dists, gpu_pnts + 64 * KangCnt, KangCnt * 32, cudaMemcpyHostToDevice);
+	}
+
+	err = cudaMemcpyAsync(Kparams.dists, Kparams.L2 + 8ull * KangCnt, 32ull * KangCnt, cudaMemcpyDeviceToDevice, stream_compute);
 	if (err != cudaSuccess)
 	{
-		printf("GPU %d, cudaMemcpy failed: %s\n", CudaIndex, cudaGetErrorString(err));
+		printf("GPU %d, cudaMemcpyAsync dists failed: %s\n", CudaIndex, cudaGetErrorString(err));
 		return false;
 	}
-	free(gpu_pnts);
 
-	err = cudaMemset(Kparams.L1S2, 0, mpCnt * Kparams.BlockSize * 8);
+	CallGpuKernelGen(Kparams, stream_compute);
+
+	err = cudaMemsetAsync(Kparams.L1S2, 0, (size_t)mpCnt * Kparams.BlockSize * 8, stream_compute);
 	if (err != cudaSuccess)
 		return false;
-	cudaMemset(Kparams.dbg_buf, 0, 1024);
-	cudaMemset(Kparams.LoopTable, 0, KangCnt * MD_LEN * sizeof(u64));
+	cudaMemsetAsync(Kparams.dbg_buf, 0, 1024, stream_compute);
+	cudaMemsetAsync(Kparams.LoopTable, 0, (size_t)KangCnt * MD_LEN * sizeof(u64), stream_compute);
 	return true;
 }
 
 #ifdef DEBUG_MODE
 int RCGpuKang::Dbg_CheckKangs()
 {
-	u32 PartStride = PNT_GROUP_CNT * (Kparams.BlockCnt * 256 * 32);
-	u64* kangs = (u64*)malloc(Kparams.KangCnt * 64);
-	u64* dists = (u64*)malloc(Kparams.KangCnt * 32);
-	cudaError_t err = cudaMemcpy(kangs, Kparams.L2, Kparams.KangCnt * 64, cudaMemcpyDeviceToHost);
-	err = cudaMemcpy(dists, Kparams.dists, Kparams.KangCnt * 32, cudaMemcpyDeviceToHost);
+	u64 PartStride = (u64)PNT_GROUP_CNT * (u64)Kparams.BlockCnt * 256ull * 32ull;
+	u64* kangs = (u64*)malloc((size_t)Kparams.KangCnt * 64);
+	u64* dists = (u64*)malloc((size_t)Kparams.KangCnt * 32);
+	cudaMemcpy(kangs, Kparams.L2, (size_t)Kparams.KangCnt * 64, cudaMemcpyDeviceToHost);
+	cudaMemcpy(dists, Kparams.dists, (size_t)Kparams.KangCnt * 32, cudaMemcpyDeviceToHost);
 	int res = 0;
 	for (int i = 0; i < KangCnt; i++)
 	{
@@ -596,9 +713,7 @@ int RCGpuKang::Dbg_CheckKangs()
 		p = ec.MultiplyG_Fast(dist);
 		if (neg)
 			p.y.NegModP();
-		if (i < KangCnt / 3)
-			p = p;
-		else
+		if (i >= KangCnt / 3)
 			p = ec.AddPoints(PntWild, p);
 		if (!p.IsEqual(Pnt))
 			res++;
@@ -607,7 +722,6 @@ int RCGpuKang::Dbg_CheckKangs()
 	free(dists);
 	return res;
 }
-
 #endif
 
 extern u32 gTotalErrors;
@@ -620,76 +734,106 @@ void RCGpuKang::Execute()
 	if (!Start())
 	{
 		gTotalErrors++;
+		Release();
 		return;
 	}
 #ifdef DEBUG_MODE
 	u64 iter = 1;
 #endif
-	cudaError_t err;	
-	while (!StopFlag)
-	{
-		u64 t1 = GetTickCount64();
-		cudaMemset(Kparams.DPs_out, 0, 4);
-		cudaMemset(Kparams.DPTable, 0, KangCnt * sizeof(u32));
-		cudaMemset(Kparams.LoopedKangs, 0, 8);
+	const u64 pnt_cnt = (u64)KangCnt * STEP_CNT;
+	int cur = 0;
+	int prev = 0;
+	bool has_pending = false;
+	u64 prev_t = GetTickCount64();
 
-		if (sm_inv_cnt) //use turbo asm kernels
-			Asm_CallGpuKernelAB();
-		else
+	auto ProcessCompleted = [&](int slot) -> bool {
+		cudaError_t serr = cudaEventSynchronize(ev_cnt[slot]);
+		if (serr != cudaSuccess)
 		{
-			CallGpuKernelA(Kparams);
-			CallGpuKernelB(Kparams);
-		}
-
-		CallGpuKernelC(Kparams);
-
-		int cnt;
-		err = cudaMemcpy(&cnt, Kparams.DPs_out, 4, cudaMemcpyDeviceToHost);
-		if (err != cudaSuccess)
-		{
-			printf("GPU %d, CallGpuKernel failed: %s\r\n", CudaIndex, cudaGetErrorString(err));
+			printf("GPU %d, CallGpuKernel failed: %s\r\n", CudaIndex, cudaGetErrorString(serr));
 			gTotalErrors++;
-			break;
+			return false;
 		}
-		
+
+		u32 cnt = *DPs_cnt_host[slot];
 		if (cnt >= MAX_DP_CNT)
 		{
 			cnt = MAX_DP_CNT;
 			printf("GPU %d, gpu DP buffer overflow, some points lost, increase DP value!\r\n", CudaIndex);
 		}
-		u64 pnt_cnt = (u64)KangCnt * STEP_CNT;
 
 		if (cnt)
 		{
-			err = cudaMemcpy(DPs_out, Kparams.DPs_out + 4, cnt * GPU_DP_SIZE, cudaMemcpyDeviceToHost);
-			if (err != cudaSuccess)
+			serr = cudaMemcpyAsync(DPs_out_host[slot], DPs_out_dev[slot] + 4, (size_t)cnt * GPU_DP_SIZE, cudaMemcpyDeviceToHost, stream_xfer);
+			if (serr != cudaSuccess)
 			{
 				gTotalErrors++;
-				break;
+				return false;
 			}
-			AddPointsToList(DPs_out, cnt, KangCnt, (u64)KangCnt * STEP_CNT, JumperInd);
+			serr = cudaStreamSynchronize(stream_xfer);
+			if (serr != cudaSuccess)
+			{
+				gTotalErrors++;
+				return false;
+			}
+			AddPointsToList(DPs_out_host[slot], (int)cnt, KangCnt, pnt_cnt, JumperInd);
 		}
 
-		//dbg
-		cudaMemcpy(dbg, Kparams.dbg_buf, 1024, cudaMemcpyDeviceToHost);
-
-		u32 lcnt;
-		cudaMemcpy(&lcnt, Kparams.LoopedKangs, 4, cudaMemcpyDeviceToHost);
-		//printf("GPU %d, Looped: %d\r\n", CudaIndex, lcnt);
-
-		DoRestartKangs();
-
 		u64 t2 = GetTickCount64();
-		u64 tm = t2 - t1;
+		u64 tm = t2 - prev_t;
 		if (!tm)
 			tm = 1;
+		prev_t = t2;
 		int cur_speed = (int)(pnt_cnt / (tm * 1000));
-		//printf("GPU %d kernel time %d ms, speed %d MH\r\n", CudaIndex, (int)tm, cur_speed);
-
 		SpeedStats[cur_stats_ind] = cur_speed;
 		cur_stats_ind = (cur_stats_ind + 1) % STATS_WND_SIZE;
+		return true;
+	};
+
+	while (!StopFlag)
+	{
+		if (hasRestarts.load(std::memory_order_relaxed))
+		{
+			cudaStreamSynchronize(stream_compute);
+			DoRestartKangs();
+		}
+
+		Kparams.DPs_out = DPs_out_dev[cur];
+
+		cudaMemsetAsync(Kparams.DPs_out, 0, 4, stream_compute);
+		cudaMemsetAsync(Kparams.DPTable, 0, (size_t)KangCnt * sizeof(u32), stream_compute);
+		cudaMemsetAsync(Kparams.LoopedKangs, 0, 8, stream_compute);
+
+		if (sm_inv_cnt) //use turbo asm kernels
+			Asm_CallGpuKernelAB();
+		else
+		{
+			CallGpuKernelA(Kparams, stream_compute);
+			CallGpuKernelB(Kparams, stream_compute);
+		}
+
+		// Signal KernelB completion so stream_xfer can fetch DP count while KernelC & next KernelA run
+		cudaEventRecord(ev_kernelB[cur], stream_compute);
+		CallGpuKernelC(Kparams, stream_compute);
+
+		// Overlap: while GPU executes iteration `cur`, drain & process iteration `prev`
+		if (has_pending)
+		{
+			if (!ProcessCompleted(prev))
+			{
+				has_pending = false;
+				break;
+			}
+		}
+
+		// Queue async DP count D2H for `cur` now that stream_xfer is idle
+		cudaStreamWaitEvent(stream_xfer, ev_kernelB[cur], 0);
+		cudaMemcpyAsync(DPs_cnt_host[cur], DPs_out_dev[cur], 4, cudaMemcpyDeviceToHost, stream_xfer);
+		cudaEventRecord(ev_cnt[cur], stream_xfer);
 
 #ifdef DEBUG_MODE
+		cudaStreamSynchronize(stream_compute);
+		cudaMemcpy(dbg, Kparams.dbg_buf, 1024, cudaMemcpyDeviceToHost);
 		if ((iter % 300) == 0)
 		{
 			int corr_cnt = Dbg_CheckKangs();
@@ -704,8 +848,15 @@ void RCGpuKang::Execute()
 		iter++;
 #endif
 
-		
+		prev = cur;
+		cur ^= 1;
+		has_pending = true;
 	}
+
+	if (has_pending)
+		ProcessCompleted(prev);
+	cudaStreamSynchronize(stream_compute);
+	cudaStreamSynchronize(stream_xfer);
 
 	Release();
 }
@@ -714,6 +865,7 @@ void RCGpuKang::ToRestartKangaroo(int KangInd)
 {
 	cr.Enter();
 	lsToRestart.push_back(KangInd);
+	hasRestarts.store(true, std::memory_order_relaxed);
 	cr.Leave();
 }
 
@@ -727,22 +879,10 @@ int RCGpuKang::GetStatsSpeed()
 
 void RCGpuKang::Asm_CallGpuKernelAB()
 {
-	TCallKernelParams kp;
-
-	strcpy(kp.kernel_name, "KernelA");
-	kp.blockSize = Kparams.BlockSize;
-	kp.blockCnt = Kparams.BlockCnt + sm_inv_cnt;
-	kp.stream = NULL;
-	kp.kernel_param_ptr = &Kparams;
-	kp.kernel_param_size = sizeof(Kparams);
-	kp.sharedSize = Kparams.KernelA_LDS_Size;
-	cudaMemset(((u8*)Kparams.L2) + 96 * Kparams.KangCnt, 0, Inv_DataSize);
-	if (!cc.CallKernel(kp))
+	cudaMemsetAsync(((u8*)Kparams.L2) + 96ull * Kparams.KangCnt, 0, Inv_DataSize, stream_compute);
+	if (!cc.LaunchKernel(fnKernelA, Kparams.BlockCnt + sm_inv_cnt, Kparams.BlockSize, Kparams.KernelA_LDS_Size, stream_compute, &Kparams))
 		fprintf(stderr, "KernelA failed!");
 
-	strcpy(kp.kernel_name, "KernelB");
-	kp.blockCnt = Kparams.BlockCnt;
-	kp.sharedSize = Kparams.KernelB_LDS_Size;
-	if (!cc.CallKernel(kp))
+	if (!cc.LaunchKernel(fnKernelB, Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelB_LDS_Size, stream_compute, &Kparams))
 		fprintf(stderr, "KernelB failed!");
 }

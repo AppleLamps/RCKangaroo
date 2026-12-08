@@ -105,12 +105,214 @@ bool EcPoint::SetHexStr(const char* str)
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Precomputed 4-bit windowed table for G: GWinTable[w][j] = j * 16^w * G (j = 1..15)
+static EcPoint GWinTable[64][16];
+static bool GWinTableInited = false;
+
+struct EcPointJac
+{
+	EcInt X;
+	EcInt Y;
+	EcInt Z;
+};
+
+static inline void DoublePointJac(EcPointJac& p)
+{
+	EcInt A = p.X;
+	A.MulModP(p.X);
+	EcInt B = p.Y;
+	B.MulModP(p.Y);
+	EcInt C = B;
+	C.MulModP(B);
+
+	EcInt S = p.X;
+	S.MulModP(B);
+	S.AddModP(S);
+	S.AddModP(S);
+
+	EcInt M = A;
+	M.AddModP(A);
+	M.AddModP(A);
+
+	EcInt X3 = M;
+	X3.MulModP(M);
+	X3.SubModP(S);
+	X3.SubModP(S);
+
+	EcInt Z3 = p.Y;
+	Z3.MulModP(p.Z);
+	Z3.AddModP(Z3);
+
+	EcInt C8 = C;
+	C8.AddModP(C8);
+	C8.AddModP(C8);
+	C8.AddModP(C8);
+
+	EcInt Y3 = S;
+	Y3.SubModP(X3);
+	Y3.MulModP(M);
+	Y3.SubModP(C8);
+
+	p.X = X3;
+	p.Y = Y3;
+	p.Z = Z3;
+}
+
+static inline void AddPointMixed(EcPointJac& acc, EcPoint& aff)
+{
+	EcInt Z1Z1 = acc.Z;
+	Z1Z1.MulModP(acc.Z);
+
+	EcInt U2 = aff.x;
+	U2.MulModP(Z1Z1);
+
+	EcInt S2 = aff.y;
+	S2.MulModP(acc.Z);
+	S2.MulModP(Z1Z1);
+
+	EcInt H = U2;
+	H.SubModP(acc.X);
+
+	EcInt R = S2;
+	R.SubModP(acc.Y);
+
+	if (H.IsZero())
+	{
+		if (R.IsZero())
+			DoublePointJac(acc);
+		else
+		{
+			acc.X.SetZero();
+			acc.Y.SetZero();
+			acc.Z.SetZero();
+		}
+		return;
+	}
+
+	EcInt H2 = H;
+	H2.MulModP(H);
+
+	EcInt H3 = H;
+	H3.MulModP(H2);
+
+	EcInt U1H2 = acc.X;
+	U1H2.MulModP(H2);
+
+	EcInt X3 = R;
+	X3.MulModP(R);
+	X3.SubModP(H3);
+	X3.SubModP(U1H2);
+	X3.SubModP(U1H2);
+
+	EcInt Y1H3 = acc.Y;
+	Y1H3.MulModP(H3);
+
+	EcInt Y3 = U1H2;
+	Y3.SubModP(X3);
+	Y3.MulModP(R);
+	Y3.SubModP(Y1H3);
+
+	acc.Z.MulModP(H);
+	acc.X = X3;
+	acc.Y = Y3;
+}
+
+static void BatchJacToAffine(const EcPointJac* in, EcPoint* out, int count)
+{
+	if (count <= 0)
+		return;
+	std::vector<EcInt> prefix(count);
+	prefix[0] = in[0].Z;
+	for (int i = 1; i < count; i++)
+	{
+		prefix[i] = prefix[i - 1];
+		prefix[i].MulModP(const_cast<EcInt&>(in[i].Z));
+	}
+	EcInt inv = prefix[count - 1];
+	inv.InvModP();
+	for (int i = count - 1; i >= 0; i--)
+	{
+		EcInt zinv;
+		if (i > 0)
+		{
+			zinv = inv;
+			zinv.MulModP(prefix[i - 1]);
+			inv.MulModP(const_cast<EcInt&>(in[i].Z));
+		}
+		else
+		{
+			zinv = inv;
+		}
+		EcInt zinv2 = zinv;
+		zinv2.MulModP(zinv);
+		EcInt zinv3 = zinv2;
+		zinv3.MulModP(zinv);
+
+		out[i].x = in[i].X;
+		out[i].x.MulModP(zinv2);
+		out[i].y = in[i].Y;
+		out[i].y.MulModP(zinv3);
+	}
+}
+
+void GetGPow2Table(u64* out_table, int count)
+{
+	for (int i = 0; i < count; i++)
+	{
+		const EcPoint& p = GWinTable[i >> 2][1 << (i & 3)];
+		memcpy(out_table + (size_t)i * 8 + 0, p.x.data, 32);
+		memcpy(out_table + (size_t)i * 8 + 4, p.y.data, 32);
+	}
+}
+
 // https://en.bitcoin.it/wiki/Secp256k1
 void InitEc()
 {
 	g_P.SetHexStr("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F"); //Fp
 	g_G.x.SetHexStr("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798"); //G.x
 	g_G.y.SetHexStr("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8"); //G.y
+
+	// Precompute 64 4-bit windows for fast Ec::MultiplyG (only 2 batch inversions total)
+	EcPointJac basesJac[64];
+	EcPoint basesAff[64];
+	basesJac[0].X = g_G.x;
+	basesJac[0].Y = g_G.y;
+	basesJac[0].Z.Set(1);
+	for (int w = 1; w < 64; w++)
+	{
+		basesJac[w] = basesJac[w - 1];
+		DoublePointJac(basesJac[w]);
+		DoublePointJac(basesJac[w]);
+		DoublePointJac(basesJac[w]);
+		DoublePointJac(basesJac[w]);
+	}
+	BatchJacToAffine(basesJac, basesAff, 64);
+
+	std::vector<EcPointJac> multsJac(64 * 14);
+	std::vector<EcPoint> multsAff(64 * 14);
+	for (int w = 0; w < 64; w++)
+	{
+		GWinTable[w][1] = basesAff[w];
+		EcPointJac cur;
+		cur.X = basesAff[w].x;
+		cur.Y = basesAff[w].y;
+		cur.Z.Set(1);
+		DoublePointJac(cur);
+		multsJac[w * 14 + 0] = cur;
+		for (int j = 3; j <= 15; j++)
+		{
+			AddPointMixed(cur, basesAff[w]);
+			multsJac[w * 14 + (j - 2)] = cur;
+		}
+	}
+	BatchJacToAffine(multsJac.data(), multsAff.data(), 64 * 14);
+	for (int w = 0; w < 64; w++)
+	{
+		for (int j = 2; j <= 15; j++)
+			GWinTable[w][j] = multsAff[w * 14 + (j - 2)];
+	}
+	GWinTableInited = true;
+
 #ifdef DEBUG_MODE
 	GTable = (u8*)malloc(16 * 256 * 256 * 64);
 	EcPoint pnt = g_G;
@@ -119,7 +321,7 @@ void InitEc()
 		pnt.SaveToBuffer64(GTable + (i * 256 * 256) * 64);
 		EcPoint tmp = pnt;
 		pnt = Ec::DoublePoint(pnt);
-		for (int j = 1; j < 256 * 256 - 1; j++)
+		for (int j = 1; j < 256 * 256; j++)
 		{
 			pnt.SaveToBuffer64(GTable + (i * 256 * 256 + j) * 64);
 			pnt = Ec::AddPoints(pnt, tmp);
@@ -199,30 +401,62 @@ EcPoint Ec::DoublePoint(EcPoint& pnt)
 EcPoint Ec::MultiplyG(EcInt& k)
 {
 	EcPoint res;
-	EcPoint t = g_G;
-	bool first = true;
 	int n = 3;
 	while ((n >= 0) && !k.data[n])
 		n--;
 	if (n < 0)
 		return res; //error
-	int index;                     
-	_BitScanReverse64((DWORD*)&index, k.data[n]);
-	for (int i = 0; i <= 64 * n + index; i++)
+
+	EcPointJac acc;
+	bool first = true;
+	int single_win = -1;
+	u32 single_nib = 0;
+
+	for (int limb = 0; limb <= n; limb++)
 	{
-		u8 v = (k.data[i / 64] >> (i % 64)) & 1;	
-		if (v)
+		u64 v = k.data[limb];
+		if (!v)
+			continue;
+		int base_w = limb * 16;
+		for (int sub = 0; sub < 16 && v; sub++, v >>= 4)
 		{
+			u32 nib = (u32)(v & 0xF);
+			if (!nib)
+				continue;
+			int w = base_w + sub;
 			if (first)
 			{
 				first = false;
-				res = t;
+				single_win = w;
+				single_nib = nib;
+				acc.X = GWinTable[w][nib].x;
+				acc.Y = GWinTable[w][nib].y;
+				acc.Z.Set(1);
 			}
 			else
-				res = Ec::AddPoints(res, t);
+			{
+				single_win = -1;
+				AddPointMixed(acc, GWinTable[w][nib]);
+			}
 		}
-		t = Ec::DoublePoint(t);
 	}
+
+	if (first)
+		return res;
+	if (single_win >= 0)
+		return GWinTable[single_win][single_nib];
+
+	EcInt zinv = acc.Z;
+	zinv.InvModP();
+	EcInt zinv2 = zinv;
+	zinv2.MulModP(zinv);
+	EcInt zinv3 = zinv2;
+	zinv3.MulModP(zinv);
+
+	res.x = acc.X;
+	res.x.MulModP(zinv2);
+	res.y = acc.Y;
+	res.y.MulModP(zinv3);
 	return res;
 }
 
@@ -445,12 +679,14 @@ bool EcInt::IsLessThanI(EcInt& val)
 
 bool EcInt::IsEqual(EcInt& val)
 {
-	return memcmp(val.data, this->data, 40) == 0;
+	return (data[0] == val.data[0]) && (data[1] == val.data[1]) &&
+	       (data[2] == val.data[2]) && (data[3] == val.data[3]) &&
+	       (data[4] == val.data[4]);
 }
 
 bool EcInt::IsZero()
 {
-	return ((data[0] == 0) && (data[1] == 0) && (data[2] == 0) && (data[3] == 0) && (data[4] == 0));
+	return ((data[0] | data[1] | data[2] | data[3] | data[4]) == 0);
 }
 
 void EcInt::AddModP(EcInt& val)
@@ -484,11 +720,14 @@ void EcInt::ShiftRight(int nbits)
 			data[i] = 0;
 		nbits -= 64 * offset;
 	}
-	data[0] = __shiftright128(data[0], data[1], nbits);
-	data[1] = __shiftright128(data[1], data[2], nbits);
-	data[2] = __shiftright128(data[2], data[3], nbits);
-	data[3] = __shiftright128(data[3], data[4], nbits);
-	data[4] = ((i64)data[4]) >> nbits;
+	if (nbits)
+	{
+		data[0] = __shiftright128(data[0], data[1], nbits);
+		data[1] = __shiftright128(data[1], data[2], nbits);
+		data[2] = __shiftright128(data[2], data[3], nbits);
+		data[3] = __shiftright128(data[3], data[4], nbits);
+		data[4] = ((i64)data[4]) >> nbits;
+	}
 }
 
 void EcInt::ShiftLeft(int nbits)
@@ -502,11 +741,14 @@ void EcInt::ShiftLeft(int nbits)
 			data[i] = 0;
 		nbits -= 64 * offset;
 	}
-	data[4] = __shiftleft128(data[3], data[4], nbits);
-	data[3] = __shiftleft128(data[2], data[3], nbits);
-	data[2] = __shiftleft128(data[1], data[2], nbits);
-	data[1] = __shiftleft128(data[0], data[1], nbits);
-	data[0] = data[0] << nbits;
+	if (nbits)
+	{
+		data[4] = __shiftleft128(data[3], data[4], nbits);
+		data[3] = __shiftleft128(data[2], data[3], nbits);
+		data[2] = __shiftleft128(data[1], data[2], nbits);
+		data[1] = __shiftleft128(data[0], data[1], nbits);
+		data[0] = data[0] << nbits;
+	}
 }
 
 void EcInt::MulModP(EcInt& val)
@@ -531,6 +773,8 @@ void EcInt::MulModP(EcInt& val)
 	c = _addcarry_u64(c, 0, buff[2], data + 2);
 	data[4] = _addcarry_u64(c, buff[3], 0, data + 3);
 	while (data[4])
+		Sub(g_P);
+	if (!IsLessThanU(g_P))
 		Sub(g_P);
 }
 
@@ -698,7 +942,17 @@ CriticalSection cs_rnd;
 
 void SetRndSeed(u64 seed)
 {
+	cs_rnd.Enter();
 	rng.seed(seed);
+	cs_rnd.Leave();
+}
+
+u64 GetRndU64()
+{
+	cs_rnd.Enter();
+	u64 v = rng();
+	cs_rnd.Leave();
+	return v;
 }
 
 void EcInt::RndBits(int nbits)
@@ -713,6 +967,16 @@ void EcInt::RndBits(int nbits)
 	data[nbits / 64] &= (1ull << (nbits % 64)) - 1;
 }
 
+void EcInt::RndBits(int nbits, std::mt19937_64& local_rng)
+{
+	SetZero();
+	if (nbits > 256)
+		nbits = 256;
+	for (int i = 0; i < (nbits + 63) / 64; i++)
+		data[i] = local_rng();
+	data[nbits / 64] &= (1ull << (nbits % 64)) - 1;
+}
+
 //up to 256 bits only
 void EcInt::RndMax(EcInt& max)
 {
@@ -722,17 +986,28 @@ void EcInt::RndMax(EcInt& max)
 		n--;
 	if (n < 0)
 		return;
-	u64 val = max.data[n];
-	int k = 0;
-	while ((val & 0x8000000000000000) == 0)
-	{
-		val <<= 1;
-		k++;
-	}
-	int bits = 64 * n + (64 - k);
+	DWORD msb;
+	_BitScanReverse64(&msb, max.data[n]);
+	int bits = 64 * n + (int)msb + 1;
 	RndBits(bits);
 	while (!IsLessThanU(max)) // :)
 		RndBits(bits);
+}
+
+void EcInt::RndMax(EcInt& max, std::mt19937_64& local_rng)
+{
+	SetZero();
+	int n = 3;
+	while ((n >= 0) && !max.data[n])
+		n--;
+	if (n < 0)
+		return;
+	DWORD msb;
+	_BitScanReverse64(&msb, max.data[n]);
+	int bits = 64 * n + (int)msb + 1;
+	RndBits(bits, local_rng);
+	while (!IsLessThanU(max))
+		RndBits(bits, local_rng);
 }
 
 

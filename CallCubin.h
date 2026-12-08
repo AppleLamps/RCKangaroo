@@ -29,6 +29,9 @@ public:
 	~TCubinCall();
 
 	bool LoadCubin(const char* fn);
+	void Unload();
+	bool PrepareKernel(const char* kernel_name, int sharedSize, CUfunction* outFunc);
+	bool LaunchKernel(CUfunction f, int blockCnt, int blockSize, int sharedSize, cudaStream_t stream, void* kernel_param_ptr);
 	bool CallKernel(TCallKernelParams params);
 	bool CopyToSymbol(const char* sym_name, void* data, int size);
 };

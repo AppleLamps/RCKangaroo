@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <random>
 #include "defs.h"
 #include "utils.h"
 
@@ -44,6 +45,8 @@ public:
 
 	void RndBits(int nbits);
 	void RndMax(EcInt& max);
+	void RndBits(int nbits, std::mt19937_64& local_rng);
+	void RndMax(EcInt& max, std::mt19937_64& local_rng);
 
 	u64 data[4 + 1];
 };
@@ -75,3 +78,5 @@ public:
 void InitEc();
 void DeInitEc();
 void SetRndSeed(u64 seed);
+u64 GetRndU64();
+void GetGPow2Table(u64* out_table, int count);

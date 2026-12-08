@@ -5,46 +5,12 @@
 
 
 #include "utils.h"
+#include <stdlib.h>
 #include <wchar.h>
 
 #ifdef _WIN32
 
 #else
-
-void _BitScanReverse64(u32* index, u64 msk) 
-{
-    *index = 63 - __builtin_clzll(msk); 
-}
-
-void _BitScanForward64(u32* index, u64 msk) 
-{
-    *index = __builtin_ffsll(msk) - 1; 
-}
-
-u64 _umul128(u64 m1, u64 m2, u64* hi) 
-{ 
-    uint128_t ab = (uint128_t)m1 * m2; *hi = (u64)(ab >> 64); return (u64)ab; 
-}
-
-u64 __shiftright128 (u64 LowPart, u64 HighPart, u8 Shift)
-{
-   u64 ret;
-   __asm__ ("shrd {%[Shift],%[HighPart],%[LowPart]|%[LowPart], %[HighPart], %[Shift]}" 
-      : [ret] "=r" (ret)
-      : [LowPart] "0" (LowPart), [HighPart] "r" (HighPart), [Shift] "Jc" (Shift)
-      : "cc");
-   return ret;
-}
-
-u64 __shiftleft128 (u64 LowPart, u64 HighPart, u8 Shift)
-{
-   u64 ret;
-   __asm__ ("shld {%[Shift],%[LowPart],%[HighPart]|%[HighPart], %[LowPart], %[Shift]}" 
-      : [ret] "=r" (ret)
-      : [LowPart] "r" (LowPart), [HighPart] "0" (HighPart), [Shift] "Jc" (Shift)
-      : "cc");
-   return ret;
-}   
 
 u64 GetTickCount64()
 {
@@ -53,6 +19,33 @@ u64 GetTickCount64()
 	return (u64)(ts.tv_nsec / 1000000) + ((u64)ts.tv_sec * 1000ull);
 }
 #endif
+
+static inline u64 bswap64_u(u64 v)
+{
+#ifdef _MSC_VER
+	return _byteswap_uint64(v);
+#else
+	return __builtin_bswap64(v);
+#endif
+}
+
+static inline int CompareKey9(const u8* a, const u8* b)
+{
+	u64 a0, b0;
+	memcpy(&a0, a, 8);
+	memcpy(&b0, b, 8);
+	if (a0 != b0)
+		return (bswap64_u(a0) < bswap64_u(b0)) ? -1 : 1;
+	return (int)a[8] - (int)b[8];
+}
+
+static inline bool EqualKey9(const u8* a, const u8* b)
+{
+	u64 a0, b0;
+	memcpy(&a0, a, 8);
+	memcpy(&b0, b, 8);
+	return (a0 == b0) && (a[8] == b[8]);
+}
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -66,6 +59,8 @@ u64 GetTickCount64()
 #define MEM_PAGE_SIZE		(128 * 1024)
 #define RECS_IN_PAGE		(MEM_PAGE_SIZE / DB_REC_LEN)
 #define MAX_PAGES_CNT		(0xFFFFFFFF / RECS_IN_PAGE)
+
+static_assert(DB_REC_LEN == 32 && RECS_IN_PAGE == 4096, "MemPool::GetRecPtr bit shifts assume DB_REC_LEN=32 and RECS_IN_PAGE=4096");
 
 MemPool::MemPool()
 {
@@ -93,27 +88,24 @@ void* MemPool::AllocRec(u32* cmp_ptr)
 	{
 		if (pages.size() >= MAX_PAGES_CNT)
 			return NULL; //overflow
-		pages.push_back(malloc(MEM_PAGE_SIZE));
+		void* page = malloc(MEM_PAGE_SIZE);
+		if (!page)
+			return NULL;
+		pages.push_back(page);
 		pnt = 0;
 	}
 	u32 page_ind = (u32)pages.size() - 1;
 	mem = (u8*)pages[page_ind] + pnt;
-	*cmp_ptr = (page_ind * RECS_IN_PAGE) | (pnt / DB_REC_LEN);
+	*cmp_ptr = (page_ind << 12) | (pnt >> 5);
 	pnt += DB_REC_LEN;
 	return mem;
-}
-
-void* MemPool::GetRecPtr(u32 cmp_ptr)
-{
-	u32 page_ind = cmp_ptr / RECS_IN_PAGE;
-	u32 rec_ind = cmp_ptr % RECS_IN_PAGE;
-	return (u8*)pages[page_ind] + DB_REC_LEN * rec_ind;
 }
 
 TFastBase::TFastBase()
 {
 	memset(lists, 0, sizeof(lists));
 	memset(Header, 0, sizeof(Header));
+	totalBlocks = 0;
 }
 
 TFastBase::~TFastBase()
@@ -128,7 +120,7 @@ void TFastBase::Clear()
 		for (int j = 0; j < 256; j++)
 			for (int k = 0; k < 256; k++)
 			{
-				if (lists[i][j][k].data)
+				if (lists[i][j][k].capacity)
 					free(lists[i][j][k].data);
 				lists[i][j][k].data = NULL;
 				lists[i][j][k].capacity = 0;
@@ -136,33 +128,30 @@ void TFastBase::Clear()
 			}
 		mps[i].Clear();
 	}
+	totalBlocks = 0;
 }
 
 u64 TFastBase::GetBlockCnt()
 {
-	u64 blockCount = 0;
-	for (int i = 0; i < 256; i++)
-		for (int j = 0; j < 256; j++)
-			for (int k = 0; k < 256; k++)
-			blockCount += lists[i][j][k].cnt;
-	return blockCount;
+	return totalBlocks;
 }
 
 // http://en.cppreference.com/w/cpp/algorithm/lower_bound
-int TFastBase::lower_bound(TListRec* list, int mps_ind, u8* data)
+int TFastBase::lower_bound(const TListRec* list, int mps_ind, const u8* data)
 {
 	int count = list->cnt;
-	int it, first, step;
-	first = 0;
+	if (count == 0)
+		return 0;
+	const u32* arr = list->capacity ? list->data : list->inline_data;
+	int first = 0;
 	while (count > 0)
 	{
-		it = first;
-		step = count / 2;   
-		it += step;
-		void* ptr = mps[mps_ind].GetRecPtr(list->data[it]);
-		if (memcmp(ptr, data, DB_FIND_LEN) < 0)
+		int step = count >> 1;
+		int it = first + step;
+		const u8* ptr = (const u8*)mps[mps_ind].GetRecPtr(arr[it]);
+		if (CompareKey9(ptr, data) < 0)
 		{
-			first = ++it;
+			first = it + 1;
 			count -= step + 1;
 		}
 		else
@@ -170,70 +159,203 @@ int TFastBase::lower_bound(TListRec* list, int mps_ind, u8* data)
 	}
 	return first;
 }
- 
+
 u8* TFastBase::AddDataBlock(u8* data, int pos)
 {
 	TListRec* list = &lists[data[0]][data[1]][data[2]];
-	if (list->cnt >= list->capacity)
+	u32* arr;
+	if (list->capacity == 0)
 	{
-		u32 grow = list->capacity / 2;
-		if (grow < DB_MIN_GROW_CNT)
-			grow = DB_MIN_GROW_CNT;
-		u32 newcap = list->capacity + grow;
-		if (newcap > 0xFFFF)
-			newcap = 0xFFFF;
-		if (newcap <= list->capacity)
-			return NULL; //failed
-		list->data = (u32*)realloc(list->data, newcap * sizeof(u32));
-		list->capacity = newcap;
+		if (list->cnt < TLIST_INLINE_CAP)
+		{
+			arr = list->inline_data;
+		}
+		else
+		{
+			u32 newcap = (u32)(TLIST_INLINE_CAP * 2);
+			u32* newdata = (u32*)malloc(newcap * sizeof(u32));
+			if (!newdata)
+				return NULL;
+			memcpy(newdata, list->inline_data, list->cnt * sizeof(u32));
+			list->data = newdata;
+			list->capacity = (u16)newcap;
+			arr = newdata;
+		}
+	}
+	else
+	{
+		if (list->cnt >= list->capacity)
+		{
+			u32 grow = list->capacity >> 1;
+			if (grow < DB_MIN_GROW_CNT)
+				grow = DB_MIN_GROW_CNT;
+			u32 newcap = list->capacity + grow;
+			if (newcap > 0xFFFF)
+				newcap = 0xFFFF;
+			if (newcap <= list->capacity)
+				return NULL; //failed
+			u32* newdata = (u32*)realloc(list->data, newcap * sizeof(u32));
+			if (!newdata)
+				return NULL;
+			list->data = newdata;
+			list->capacity = (u16)newcap;
+		}
+		arr = list->data;
 	}
 	int first = (pos < 0) ? lower_bound(list, data[0], data + 3) : pos;
-	memmove(list->data + first + 1, list->data + first, (list->cnt - first) * sizeof(u32));
+	if (first < list->cnt)
+		memmove(arr + first + 1, arr + first, (list->cnt - first) * sizeof(u32));
 	u32 cmp_ptr;
 	void* ptr = mps[data[0]].AllocRec(&cmp_ptr);
-	list->data[first] = cmp_ptr;
+	if (!ptr)
+		return NULL;
+	arr[first] = cmp_ptr;
 	memcpy(ptr, data + 3, DB_REC_LEN);
 	list->cnt++;
+	totalBlocks++;
 	return (u8*)ptr;
 }
 
 u8* TFastBase::FindDataBlock(u8* data)
 {
-	bool res = false;
 	TListRec* list = &lists[data[0]][data[1]][data[2]];
+	if (list->cnt == 0)
+		return NULL;
 	int first = lower_bound(list, data[0], data + 3);
 	if (first == list->cnt)
 		return NULL;
-	void* ptr = mps[data[0]].GetRecPtr(list->data[first]);
-	if (memcmp(ptr, data + 3, DB_FIND_LEN))
+	const u32* arr = list->capacity ? list->data : list->inline_data;
+	u8* ptr = (u8*)mps[data[0]].GetRecPtr(arr[first]);
+	if (!EqualKey9(ptr, data + 3))
 		return NULL;
-	return (u8*)ptr;
+	return ptr;
 }
 
 u8* TFastBase::FindOrAddDataBlock(u8* data)
 {
-	void* ptr;
 	TListRec* list = &lists[data[0]][data[1]][data[2]];
+	if (list->cnt == 0)
+	{
+		AddDataBlock(data, 0);
+		return NULL;
+	}
 	int first = lower_bound(list, data[0], data + 3);
-	if (first == list->cnt)
-		goto label_not_found;
-	ptr = mps[data[0]].GetRecPtr(list->data[first]);
-	if (memcmp(ptr, data + 3, DB_FIND_LEN))
-		goto label_not_found;
-	return (u8*)ptr;
-label_not_found:
+	if (first < list->cnt)
+	{
+		const u32* arr = list->capacity ? list->data : list->inline_data;
+		u8* ptr = (u8*)mps[data[0]].GetRecPtr(arr[first]);
+		if (EqualKey9(ptr, data + 3))
+			return ptr;
+	}
 	AddDataBlock(data, first);
 	return NULL;
 }
 
-//slow but I hope you are not going to create huge DB with this proof-of-concept software
+namespace {
+struct BufferedFileReader
+{
+	FILE* fp;
+	std::vector<u8> buf;
+	size_t pos;
+	size_t len;
+
+	BufferedFileReader(FILE* f, size_t cap = 1024 * 1024) : fp(f), buf(cap), pos(0), len(0) {}
+
+	inline bool Read(void* dst, size_t n)
+	{
+		if (pos + n <= len)
+		{
+			memcpy(dst, buf.data() + pos, n);
+			pos += n;
+			return true;
+		}
+		return ReadSlow(dst, n);
+	}
+
+	bool ReadSlow(void* dst, size_t n)
+	{
+		u8* out = (u8*)dst;
+		while (n > 0)
+		{
+			size_t avail = len - pos;
+			if (avail == 0)
+			{
+				len = fread(buf.data(), 1, buf.size(), fp);
+				pos = 0;
+				if (len == 0)
+					return false;
+				avail = len;
+			}
+			size_t chunk = (n < avail) ? n : avail;
+			memcpy(out, buf.data() + pos, chunk);
+			pos += chunk;
+			out += chunk;
+			n -= chunk;
+		}
+		return true;
+	}
+};
+
+struct BufferedFileWriter
+{
+	FILE* fp;
+	std::vector<u8> buf;
+	size_t pos;
+
+	BufferedFileWriter(FILE* f, size_t cap = 1024 * 1024) : fp(f), buf(cap), pos(0) {}
+
+	bool Flush()
+	{
+		if (pos == 0)
+			return true;
+		if (fwrite(buf.data(), 1, pos, fp) != pos)
+			return false;
+		pos = 0;
+		return true;
+	}
+
+	inline bool Write(const void* src, size_t n)
+	{
+		if (pos + n <= buf.size())
+		{
+			memcpy(buf.data() + pos, src, n);
+			pos += n;
+			return true;
+		}
+		return WriteSlow(src, n);
+	}
+
+	bool WriteSlow(const void* src, size_t n)
+	{
+		const u8* in = (const u8*)src;
+		while (n > 0)
+		{
+			size_t space = buf.size() - pos;
+			if (space == 0)
+			{
+				if (!Flush())
+					return false;
+				space = buf.size();
+			}
+			size_t chunk = (n < space) ? n : space;
+			memcpy(buf.data() + pos, in, chunk);
+			pos += chunk;
+			in += chunk;
+			n -= chunk;
+		}
+		return true;
+	}
+};
+} // namespace
+
 bool TFastBase::LoadFromFile(char* fn)
 {
 	Clear();
 	FILE* fp = fopen(fn, "rb");
 	if (!fp)
 		return false;
-	if (fread(Header, 1, sizeof(Header), fp) != sizeof(Header))
+	BufferedFileReader reader(fp);
+	if (!reader.Read(Header, sizeof(Header)))
 	{
 		fclose(fp);
 		return false;
@@ -243,29 +365,52 @@ bool TFastBase::LoadFromFile(char* fn)
 			for (int k = 0; k < 256; k++)
 			{
 				TListRec* list = &lists[i][j][k];
-				fread(&list->cnt, 1, 2, fp);
-				if (list->cnt)
+				u16 cnt = 0;
+				if (!reader.Read(&cnt, 2))
 				{
-					u32 grow = list->cnt / 2;
-					if (grow < DB_MIN_GROW_CNT)
-						grow = DB_MIN_GROW_CNT;
-					u32 newcap = list->cnt + grow;
-					if (newcap > 0xFFFF)
-						newcap = 0xFFFF;
-					list->data = (u32*)realloc(list->data, newcap * sizeof(u32));
-					list->capacity = newcap;
-
-					for (int m = 0; m < list->cnt; m++)
+					fclose(fp);
+					return false;
+				}
+				list->cnt = cnt;
+				if (cnt)
+				{
+					u32* arr;
+					if (cnt <= TLIST_INLINE_CAP)
 					{
-						u32 cmp_ptr;
-						void* ptr = mps[i].AllocRec(&cmp_ptr);
-						list->data[m] = cmp_ptr;
-						if (fread(ptr, 1, DB_REC_LEN, fp) != DB_REC_LEN)
+						list->capacity = 0;
+						arr = list->inline_data;
+					}
+					else
+					{
+						u32 grow = cnt >> 1;
+						if (grow < DB_MIN_GROW_CNT)
+							grow = DB_MIN_GROW_CNT;
+						u32 newcap = cnt + grow;
+						if (newcap > 0xFFFF)
+							newcap = 0xFFFF;
+						u32* newdata = (u32*)malloc(newcap * sizeof(u32));
+						if (!newdata)
 						{
 							fclose(fp);
 							return false;
 						}
+						list->data = newdata;
+						list->capacity = (u16)newcap;
+						arr = newdata;
 					}
+
+					for (int m = 0; m < cnt; m++)
+					{
+						u32 cmp_ptr;
+						void* ptr = mps[i].AllocRec(&cmp_ptr);
+						if (!ptr || !reader.Read(ptr, DB_REC_LEN))
+						{
+							fclose(fp);
+							return false;
+						}
+						arr[m] = cmp_ptr;
+					}
+					totalBlocks += cnt;
 				}
 			}
 	fclose(fp);
@@ -277,7 +422,8 @@ bool TFastBase::SaveToFile(char* fn)
 	FILE* fp = fopen(fn, "wb");
 	if (!fp)
 		return false;
-	if (fwrite(Header, 1, sizeof(Header), fp) != sizeof(Header))
+	BufferedFileWriter writer(fp);
+	if (!writer.Write(Header, sizeof(Header)))
 	{
 		fclose(fp);
 		return false;
@@ -286,18 +432,31 @@ bool TFastBase::SaveToFile(char* fn)
 		for (int j = 0; j < 256; j++)
 			for (int k = 0; k < 256; k++)
 			{
-				TListRec* list = &lists[i][j][k];
-				fwrite(&list->cnt, 1, 2, fp);
-				for (int m = 0; m < list->cnt; m++)
+				const TListRec* list = &lists[i][j][k];
+				if (!writer.Write(&list->cnt, 2))
 				{
-					void* ptr = mps[i].GetRecPtr(list->data[m]);
-					if (fwrite(ptr, 1, DB_REC_LEN, fp) != DB_REC_LEN)
+					fclose(fp);
+					return false;
+				}
+				if (list->cnt)
+				{
+					const u32* arr = list->capacity ? list->data : list->inline_data;
+					for (int m = 0; m < list->cnt; m++)
 					{
-						fclose(fp);
-						return false;
+						void* ptr = mps[i].GetRecPtr(arr[m]);
+						if (!writer.Write(ptr, DB_REC_LEN))
+						{
+							fclose(fp);
+							return false;
+						}
 					}
 				}
 			}
+	if (!writer.Flush())
+	{
+		fclose(fp);
+		return false;
+	}
 	fclose(fp);
 	return true;
 }
